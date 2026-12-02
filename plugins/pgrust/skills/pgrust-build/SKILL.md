@@ -73,9 +73,10 @@ A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still works
 `scripts/pg-reference.sh` materializes `crates/postgres-<version>-reference`
 from the pin in `postgres-reference.lock` (tracked on this branch; not a
 Cargo member). When that path is already a tracked git tree, the script
-reuses it as-is — check `git diff --quiet -- crates/postgres-*-reference`
-before treating it as pristine. Do not edit that tree; overlays live under
-`scripts/pg-reference/` and `regress/`. See `scripts/pg-reference/README.md`.
+reuses it as-is — check `git diff --quiet HEAD -- crates/postgres-*-reference`
+(against HEAD, not just the index) before treating it as pristine. Do not
+edit that tree; overlays live under `scripts/pg-reference/` and `regress/`.
+See `scripts/pg-reference/README.md`.
 
 ## PGO training corpus (optional)
 

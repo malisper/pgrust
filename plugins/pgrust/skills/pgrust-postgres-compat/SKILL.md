@@ -69,8 +69,12 @@ When the user asks to compare or bisect behavior:
    Columnar is for analytics speedups; do not treat columnar-only features as
    Postgres regressions.
 4. **Reference source.** Use `postgres-reference.lock` + `scripts/pg-reference.sh`
-   for the pristine C tree. Diff logic against
-   `crates/postgres-*-reference/` (read-only).
+   for the C tree. When that path is already a tracked git tree, the script
+   reuses it without checking contents — local edits pass through. Before
+   diffing, confirm cleanliness with
+   `git status -- crates/postgres-*-reference` and
+   `git diff --quiet HEAD -- crates/postgres-*-reference`. Treat
+   `crates/postgres-*-reference/` as read-only.
 5. **Evidence layers** (see skill `pgrust-test-bench`):
    - Kani dual-execution proofs in `proofs/` (`USER_FACING_FUNCTIONS.tsv`)
    - Differential fuzzing / regression overlays under `regress/`
@@ -81,14 +85,16 @@ Example side-by-side check (use a `psql` on `PATH` for both, or
 
 ```bash
 # Terminal A — pgrust (example port 5432)
-psql -h /tmp -p 5432 -U postgres -c "select 1/3::numeric;"
+psql -h /tmp -p 5432 -U postgres -v VERBOSITY=verbose -c "select 1/3::numeric;"
 
 # Terminal B — stock Postgres (example port 5433)
-psql -h /tmp -p 5433 -U postgres -c "select 1/3::numeric;"
+psql -h /tmp -p 5433 -U postgres -v VERBOSITY=verbose -c "select 1/3::numeric;"
 ```
 
-Compare results, SQLSTATE, and error text. For catalog functions under proof,
-prefer the ledger status over ad-hoc guesses.
+Compare results, SQLSTATE, and error text. `-v VERBOSITY=verbose` prints
+SQLSTATE on errors; in an interactive session use `\set VERBOSITY verbose`.
+For catalog functions under proof, prefer the ledger status over ad-hoc
+guesses.
 
 ## Agent checklist
 

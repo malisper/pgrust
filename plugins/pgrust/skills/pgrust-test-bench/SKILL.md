@@ -38,7 +38,7 @@ One harness (each block starts from the repo root):
 
 ```bash
 ( cd proofs/utf8 && cargo kani -Z c-ffi --c-lib c/pg_wchar.c --c-lib c/pg_wchar_kernels.c \
-  --solver kissat --harness islegal_len1 --exact )
+  --solver kissat --harness proofs::islegal_len1 --exact )
 ```
 
 Exact flags live in the `flags` column of `proofs/SUITE.tsv`. Many families
@@ -76,7 +76,7 @@ deliverables (reproduce on real C Postgres, adjudicate).
 - When the path is already a tracked git tree, `pg-reference.sh` reuses it
   without restoring or verifying contents. Before relying on it, confirm there
   are no local edits: `git status -- crates/postgres-*-reference` and
-  `git diff --quiet -- crates/postgres-*-reference`.
+  `git diff --quiet HEAD -- crates/postgres-*-reference`.
 - Do not edit it; overlays belong in `scripts/pg-reference/` and `regress/`.
 - Default regress corpus for tooling such as `scripts/pg-regress-fast.sh` is
   the reference `src/test/regress` (see `scripts/pg-reference/README.md`).
