@@ -1,0 +1,27 @@
+{
+  "name": "pgrust",
+  "description": "Agent skills marketplace for pgrust, a Postgres-compatible database rewritten in Rust",
+  "owner": {
+    "name": "pgrust",
+    "email": "maintainers@pgrust.com"
+  },
+  "plugins": [
+    {
+      "name": "pgrust",
+      "displayName": "pgrust",
+      "source": "./plugins/pgrust",
+      "description": "Install, build, and run pgrust; work with Postgres compatibility; run tests and benchmarks; compare behavior with PostgreSQL.",
+      "category": "development",
+      "keywords": [
+        "pgrust",
+        "postgresql",
+        "postgres",
+        "database",
+        "analytics",
+        "columnar",
+        "rust",
+        "agent-skills"
+      ]
+    }
+  ]
+}
