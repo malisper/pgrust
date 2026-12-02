@@ -65,8 +65,8 @@ RUST_MIN_STACK=33554432 target/release/postgres -D /tmp/pgrust-data \
   -k /tmp -p 5432 -c listen_addresses= -c io_method=sync -c max_stack_depth=60000
 ```
 
-A data directory created by stock PostgreSQL 18 `initdb` still works (same
-on-disk format). UTF-8 is the only server encoding for v0.4-beta.
+A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still works
+(same on-disk format). UTF-8 is the only server encoding for v0.4-beta.
 
 ## PostgreSQL reference tree
 

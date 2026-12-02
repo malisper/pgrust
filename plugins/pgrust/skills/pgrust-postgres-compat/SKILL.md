@@ -75,11 +75,12 @@ When the user asks to compare or bisect behavior:
    - Differential fuzzing / regression overlays under `regress/`
    - Manual side-by-side `psql` sessions against both servers
 
-Example side-by-side check:
+Example side-by-side check (use a `psql` on `PATH` for both, or
+`bin/psql` from an unpacked release tarball for pgrust):
 
 ```bash
 # Terminal A — pgrust (example port 5432)
-bin/psql -h /tmp -p 5432 -U postgres -c "select 1/3::numeric;"
+psql -h /tmp -p 5432 -U postgres -c "select 1/3::numeric;"
 
 # Terminal B — stock Postgres (example port 5433)
 psql -h /tmp -p 5433 -U postgres -c "select 1/3::numeric;"

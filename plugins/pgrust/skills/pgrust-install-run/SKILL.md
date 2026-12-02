@@ -35,14 +35,15 @@ Linux binaries need glibc 2.34+; macOS binaries need macOS 11+.
 PLATFORM=linux-x86_64   # or linux-aarch64, linux-x86_64-znver3, linux-aarch64-neoverse-v2
 curl -LO "https://pgrust.com/downloads/v0.4-beta/pgrust-0.4-beta-$PLATFORM.tar.gz"
 curl -LO "https://pgrust.com/downloads/v0.4-beta/pgrust-0.4-beta-$PLATFORM.tar.gz.sha256"
-sha256sum -c "pgrust-0.4-beta-$PLATFORM.tar.gz.sha256"
-tar xzf "pgrust-0.4-beta-$PLATFORM.tar.gz"
-cd pgrust-0.4-beta-linux-*/
+sha256sum -c "pgrust-0.4-beta-$PLATFORM.tar.gz.sha256" &&
+tar xzf "pgrust-0.4-beta-$PLATFORM.tar.gz" &&
+cd "pgrust-0.4-beta-$PLATFORM"
 
-bin/initdb -D /tmp/pgrust-data --no-locale --encoding UTF8 -U postgres
-ulimit -s 65520
+DATA_DIR=$(mktemp -d)
+bin/initdb -D "$DATA_DIR" --no-locale --encoding UTF8 -U postgres &&
+ulimit -s 65520 &&
 RUST_MIN_STACK=33554432 bin/postgres \
-  -D /tmp/pgrust-data \
+  -D "$DATA_DIR" \
   -k /tmp -p 5432 \
   -c listen_addresses= \
   -c io_method=sync \
@@ -59,9 +60,10 @@ Expect `PostgreSQL 18.6 (pgrust 0.4-beta, build <commit>) on ...`.
 `bin/postgres --version` prints `pgrust 0.4-beta (PostgreSQL 18.6 compatible)`.
 
 **macOS:** same flow with `PLATFORM=macos-arm64` (or `macos-x86_64` /
-`macos-universal`) and `shasum -a 256 -c` instead of `sha256sum`. Prefer
-`curl` downloads so Gatekeeper quarantine is not set; browser downloads may
-need `xattr -dr com.apple.quarantine pgrust-0.4-beta-$PLATFORM`.
+`macos-universal`), `cd "pgrust-0.4-beta-$PLATFORM"`, and `shasum -a 256 -c`
+instead of `sha256sum`. Prefer `curl` downloads so Gatekeeper quarantine is
+not set; browser downloads may need
+`xattr -dr com.apple.quarantine pgrust-0.4-beta-$PLATFORM`.
 
 Keep `bin/` next to `share/`. Do not move the `postgres` binary alone; if the
 server cannot find share files, set `PGRUST_PGSHAREDIR` / `PGRUST_TZDIR` or run
@@ -70,8 +72,9 @@ from the unpacked tree.
 ### Docker
 
 ```bash
-docker run -d --name pgrust -e POSTGRES_PASSWORD=secret -p 5432:5432 malisper/pgrust:v0.4-beta
-psql -h localhost -p 5432 -U postgres
+# Pick a password; bind to loopback for local use.
+docker run -d --name pgrust -e POSTGRES_PASSWORD=change-me -p 127.0.0.1:5432:5432 malisper/pgrust:v0.4-beta
+psql -h 127.0.0.1 -p 5432 -U postgres
 # or: docker exec -it pgrust psql -U postgres
 ```
 
@@ -95,7 +98,10 @@ CREATE TABLE events (id bigint, kind text, val double precision, at timestamp)
 
 - Stop: Ctrl-C or `kill -INT <pid>` (Postgres fast shutdown).
 - Restart: same `postgres` command and data directory.
-- Wipe: `rm -rf /tmp/pgrust-data`.
+- Wipe (tarball cluster only): `rm -rf "$DATA_DIR"` (the directory from
+  `mktemp -d` above). Do this only after the server is stopped.
+- Docker: `docker stop pgrust` / `docker start pgrust` / `docker rm pgrust`
+  (Ctrl-C and wiping a host data dir do not affect the detached container).
 - Port conflict (`lock file ... already exists`): use `-p 5433` (and matching
   `psql -p`). Always `select version()` so you are not talking to stock
   Postgres on 5432 by mistake.

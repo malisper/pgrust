@@ -34,12 +34,11 @@ ledger and suite runners when answering “is function X proven?”
 Prerequisites: [cargo-kani](https://model-checking.github.io/kani/install-guide.html)
 and a C toolchain. Campaign historically used Kani 0.67.
 
-One harness:
+One harness (each block starts from the repo root):
 
 ```bash
-cd proofs/utf8
-cargo kani -Z c-ffi --c-lib c/pg_wchar.c --c-lib c/pg_wchar_kernels.c \
-  --solver kissat --harness islegal_len1 --exact
+( cd proofs/utf8 && cargo kani -Z c-ffi --c-lib c/pg_wchar.c --c-lib c/pg_wchar_kernels.c \
+  --solver kissat --harness islegal_len1 --exact )
 ```
 
 Exact flags live in the `flags` column of `proofs/SUITE.tsv`. Many families
@@ -48,19 +47,17 @@ ship `run-all.sh`.
 Whole suite:
 
 ```bash
-cd proofs
-./run-suite.sh per-commit      # <10s greens + must-fail controls
-./run-suite.sh release-gate    # + 10–30s harnesses
-./run-suite.sh all             # every GATING row incl. calibration
-./run-suite.sh measure         # dark-harness sweep (non-gating)
+( cd proofs && ./run-suite.sh per-commit )      # <10s greens + must-fail controls
+( cd proofs && ./run-suite.sh release-gate )    # + 10–30s harnesses
+( cd proofs && ./run-suite.sh all )             # every GATING row incl. calibration
+( cd proofs && ./run-suite.sh measure )         # dark-harness sweep (non-gating)
 ```
 
 Manifest checks (run after editing `SUITE.tsv`):
 
 ```bash
-cd proofs
-./lint-suite-rows.py
-./check-suite-names.py         # optional --cache DIR
+( cd proofs && ./lint-suite-rows.py )
+( cd proofs && ./check-suite-names.py )         # optional --cache DIR
 ```
 
 Harnesses run **serially** (memory protocol). Scoreboard on stdout;
