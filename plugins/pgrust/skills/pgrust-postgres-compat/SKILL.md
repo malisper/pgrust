@@ -20,9 +20,10 @@ pgrust targets **PostgreSQL 18.6** compatibility:
 
 - **Wire protocol** — existing clients and drivers connect unchanged.
 - **SQL dialect** — same SQL semantics for user-visible behavior.
-- **On-disk format** — a C PostgreSQL 18 data directory can boot under pgrust
-  and vice versa (heap / catalog format). Columnar (`pgrcolumnar`) is pgrust’s
-  table AM; v0.3 columnar needs dump/restore into v0.4-beta.
+- **On-disk format** — a UTF-8 C PostgreSQL 18 data directory can boot under
+  pgrust and vice versa (heap / catalog format). v0.4-beta supports only the
+  UTF8 server encoding. Columnar (`pgrcolumnar`) is pgrust’s table AM; v0.3
+  columnar needs dump/restore into v0.4-beta.
 - **Version strings** — `select version()` includes `pgrust`; `postgres -V`
   reports `postgres (PostgreSQL) 18.6` for tooling that checks that line.
 

@@ -40,20 +40,25 @@ tar xzf "pgrust-0.4-beta-$PLATFORM.tar.gz" &&
 cd "pgrust-0.4-beta-$PLATFORM"
 
 DATA_DIR=$(mktemp -d)
+echo "DATA_DIR=$DATA_DIR"   # reuse this path in the second terminal
 bin/initdb -D "$DATA_DIR" --no-locale --encoding UTF8 -U postgres &&
 ulimit -s 65520 &&
 RUST_MIN_STACK=33554432 bin/postgres \
   -D "$DATA_DIR" \
-  -k /tmp -p 5432 \
+  -k "$DATA_DIR" -p 5432 \
   -c listen_addresses= \
   -c io_method=sync \
   -c max_stack_depth=60000
 ```
 
-Connect from another terminal in the same unpacked directory:
+`-k "$DATA_DIR"` keeps the Unix socket in the private data dir (mode 0700)
+instead of world-writable `/tmp`, so other local users cannot connect as the
+trust-auth superuser. Connect from another terminal in the same unpacked
+directory (substitute the printed `DATA_DIR`):
 
 ```bash
-bin/psql -h /tmp -p 5432 -U postgres -c "select version()"
+DATA_DIR=…   # value printed by the start command above
+bin/psql -h "$DATA_DIR" -p 5432 -U postgres -c "select version()"
 ```
 
 Expect `PostgreSQL 18.6 (pgrust 0.4-beta, build <commit>) on ...`.
@@ -74,6 +79,8 @@ from the unpacked tree.
 ```bash
 # Pick a password; bind to loopback for local use.
 docker run -d --name pgrust -e POSTGRES_PASSWORD=change-me -p 127.0.0.1:5432:5432 malisper/pgrust:v0.4-beta
+# docker run -d returns before init finishes; wait until the server accepts connections.
+until docker exec pgrust pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
 psql -h 127.0.0.1 -p 5432 -U postgres
 # or: docker exec -it pgrust psql -U postgres
 ```

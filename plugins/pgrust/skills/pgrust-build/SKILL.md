@@ -71,15 +71,18 @@ A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still works
 ## PostgreSQL reference tree
 
 `scripts/pg-reference.sh` materializes `crates/postgres-<version>-reference`
-from the pin in `postgres-reference.lock` (gitignored; not a Cargo member).
-Do not edit that tree; overlays live under `scripts/pg-reference/` and
-`regress/`. See `scripts/pg-reference/README.md`.
+from the pin in `postgres-reference.lock` (tracked on this branch; not a
+Cargo member). When that path is already a tracked git tree, the script
+reuses it as-is — check `git diff --quiet -- crates/postgres-*-reference`
+before treating it as pristine. Do not edit that tree; overlays live under
+`scripts/pg-reference/` and `regress/`. See `scripts/pg-reference/README.md`.
 
-## PGO rebuild (optional)
+## PGO training corpus (optional)
 
-Profile-guided local rebuilds use `benchmarks/build-pgo.sh` and the public
-training corpus under `benchmarks/pgo/` (see skill `pgrust-test-bench`). Do not
-treat PGO training SQL as the published benchmark vector.
+Published Linux binaries are profile-guided. The public training corpus and
+overlap lint live under `benchmarks/pgo/` (see skill `pgrust-test-bench`).
+There is no local PGO rebuild script in this tree. Do not treat PGO training
+SQL as the published benchmark vector.
 
 ## Agent checklist
 

@@ -68,11 +68,15 @@ deliverables (reproduce on real C Postgres, adjudicate).
 ## Reference tree and regress
 
 ```bash
-# Materialize pristine PostgreSQL sources at the locked tag (18.6 / REL_18_6)
+# Ensure PostgreSQL sources at the locked tag (18.6 / REL_18_6)
 ./scripts/pg-reference.sh
 ```
 
-- Tree path: `crates/postgres-<version>-reference` (gitignored).
+- Tree path: `crates/postgres-<version>-reference` (tracked on this branch).
+- When the path is already a tracked git tree, `pg-reference.sh` reuses it
+  without restoring or verifying contents. Before relying on it, confirm there
+  are no local edits: `git status -- crates/postgres-*-reference` and
+  `git diff --quiet -- crates/postgres-*-reference`.
 - Do not edit it; overlays belong in `scripts/pg-reference/` and `regress/`.
 - Default regress corpus for tooling such as `scripts/pg-regress-fast.sh` is
   the reference `src/test/regress` (see `scripts/pg-reference/README.md`).
@@ -81,24 +85,26 @@ deliverables (reproduce on real C Postgres, adjudicate).
 ## Benchmarks and PGO
 
 Public tree currently focuses on the **PGO training corpus** under
-`benchmarks/pgo/` (and `benchmarks/build-pgo.sh` for a local PGO rebuild).
-That corpus is deliberately **not** the published measurement vector:
+`benchmarks/pgo/` (no local PGO rebuild script ships in this tree). That
+corpus is deliberately **not** the published measurement vector:
 
-- Lint refuses training statements that match published ClickBench / TPC-H /
-  TPC-DS / OLTP skeletons (`denylist/`, `lint-training-overlap.sh`).
+- `lint-training-overlap.sh` enforces exact-form non-overlap against every
+  denylist (ClickBench / TPC-H / TPC-DS / OLTP) in all training files. Column-
+  blind analytical-skeleton matches fail as `NEAR-COPY` in non-`oltp-*` files;
+  the same skeleton matches in `oltp-*` files are printed as `NOTE` lines and
+  do not fail the lint (`benchmarks/pgo/README.md`, "The column-blind guard").
 - When quoting speedups (e.g. README ClickBench up to ~1,600× vs PostgreSQL on
   `c8g.4xlarge` with pgrcolumnar), state cold runs / instance type from the
   README and never train PGO on the measurement SQL.
 
-Local PGO rebuild outline:
+Supported local corpus checks:
 
 ```bash
-# See benchmarks/pgo/README.md and benchmarks/build-pgo.sh
-./benchmarks/build-pgo.sh
+# Lint the checked-in corpus (see benchmarks/pgo/README.md)
+benchmarks/pgo/lint-training-overlap.sh
+# Expand into the files a profile run would consume (also re-lints)
+benchmarks/pgo/gen-corpus.sh /tmp/pgo-corpus
 ```
-
-`pgo-train.sh` expands the corpus via `gen-corpus.sh`, trains on a fresh
-`initdb` cluster, and logs `PGO-CORPUS sha256=...`.
 
 ## Comparing performance with Postgres
 
