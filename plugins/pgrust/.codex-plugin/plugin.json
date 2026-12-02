@@ -1,0 +1,41 @@
+{
+  "name": "pgrust",
+  "version": "0.1.0",
+  "description": "Agent skills for installing, building, and running pgrust; Postgres compatibility; tests, benchmarks, and comparing with PostgreSQL.",
+  "author": {
+    "name": "pgrust",
+    "email": "maintainers@pgrust.com"
+  },
+  "homepage": "https://pgrust.com",
+  "repository": "https://github.com/malisper/pgrust",
+  "license": "AGPL-3.0",
+  "keywords": [
+    "pgrust",
+    "postgresql",
+    "postgres",
+    "database",
+    "analytics",
+    "columnar",
+    "rust",
+    "agent-skills"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "pgrust",
+    "shortDescription": "Postgres-compatible analytics DB in Rust",
+    "longDescription": "Agent-agnostic skills for pgrust, a wire- and SQL-compatible PostgreSQL 18 rewrite in Rust built for fast analytics. Use them to install release tarballs or Docker, build from this repository, start a cluster with pgrust's initdb/postgres/psql, create pgrcolumnar tables, reason about Postgres compatibility and extensions, run proofs and related verification, and compare pgrust with stock PostgreSQL. Grounded in this repository's README, scripts, proofs/, and benchmarks/pgo/.",
+    "developerName": "pgrust",
+    "category": "Coding",
+    "capabilities": [],
+    "websiteURL": "https://pgrust.com",
+    "defaultPrompt": [
+      "Install the latest pgrust release tarball, init a data directory, start the server, and verify select version()",
+      "Build pgrust from this repo and start target/release/postgres against a fresh initdb cluster",
+      "Create a pgrcolumnar table and explain how pgrust differs from stock PostgreSQL for analytics workloads",
+      "Run the proofs per-commit suite and summarize how pgrust is verified against PostgreSQL"
+    ],
+    "brandColor": "#e0794a",
+    "composerIcon": "./assets/composer-icon.png",
+    "logo": "./assets/logo.png"
+  }
+}

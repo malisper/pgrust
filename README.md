@@ -440,6 +440,28 @@ Beyond that we want to add:
 - Adaptive planner to prevent bad plans
 - A mini version of pgrust designed for testing and being embedded
 
+## Agent skills
+
+This repository includes an agent-agnostic
+[agent skills](https://agentskills.io/) plugin marketplace so coding agents can
+load pgrust-focused skills (install/run, build from source, Postgres
+compatibility, tests and benchmarks).
+
+The marketplace catalog is
+[`.agents/plugins/marketplace.json`](.agents/plugins/marketplace.json). It
+registers the local [`plugins/pgrust`](plugins/pgrust) plugin, which ships
+`SKILL.md` skills under [`plugins/pgrust/skills/`](plugins/pgrust/skills/).
+
+**Install (generic):** point your agent’s marketplace/plugin loader at this
+repository (or at `.agents/plugins/marketplace.json`) and install the `pgrust`
+plugin. Any tool that reads `.agents` marketplaces can consume the same
+catalog.
+
+Codex and Claude Code can also install from the same layout via their plugin
+manifests under [`plugins/pgrust/.codex-plugin/`](plugins/pgrust/.codex-plugin/)
+and [`plugins/pgrust/.claude-plugin/`](plugins/pgrust/.claude-plugin/) (plus the
+root [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json)).
+
 ## Contributing
 
 We are not actively accepting pull requests right now. If you want to help

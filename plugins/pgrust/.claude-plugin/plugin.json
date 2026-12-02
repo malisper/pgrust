@@ -1,0 +1,22 @@
+{
+  "name": "pgrust",
+  "version": "0.1.0",
+  "description": "Agent skills for installing, building, and running pgrust; Postgres compatibility; tests, benchmarks, and comparing with PostgreSQL.",
+  "author": {
+    "name": "pgrust",
+    "email": "maintainers@pgrust.com"
+  },
+  "homepage": "https://pgrust.com",
+  "repository": "https://github.com/malisper/pgrust",
+  "license": "AGPL-3.0",
+  "keywords": [
+    "pgrust",
+    "postgresql",
+    "postgres",
+    "database",
+    "analytics",
+    "columnar",
+    "rust",
+    "agent-skills"
+  ]
+}
