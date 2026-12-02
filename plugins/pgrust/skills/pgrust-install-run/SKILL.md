@@ -37,10 +37,10 @@ curl -LO "https://pgrust.com/downloads/v0.4-beta/pgrust-0.4-beta-$PLATFORM.tar.g
 curl -LO "https://pgrust.com/downloads/v0.4-beta/pgrust-0.4-beta-$PLATFORM.tar.gz.sha256"
 sha256sum -c "pgrust-0.4-beta-$PLATFORM.tar.gz.sha256" &&
 tar xzf "pgrust-0.4-beta-$PLATFORM.tar.gz" &&
-cd "pgrust-0.4-beta-$PLATFORM"
-
-DATA_DIR=$(mktemp -d)
-echo "DATA_DIR=$DATA_DIR"   # reuse this path in the second terminal
+cd "pgrust-0.4-beta-$PLATFORM" &&
+DATA_DIR=$(mktemp -d) &&
+# reuse this path in the second terminal
+echo "DATA_DIR=$DATA_DIR" &&
 bin/initdb -D "$DATA_DIR" --no-locale --encoding UTF8 -U postgres &&
 ulimit -s 65520 &&
 RUST_MIN_STACK=33554432 bin/postgres \
