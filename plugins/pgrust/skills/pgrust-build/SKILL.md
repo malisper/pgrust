@@ -76,6 +76,12 @@ Unix socket private under that mode-0700 directory instead of world-writable
 `/tmp`. A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still
 works (same on-disk format). UTF-8 is the only server encoding for v0.4-beta.
 
+Check `ulimit -Hs` first: if the hard stack limit is below 65520 KiB,
+`ulimit -s 65520` fails and the `&&` chain never starts the server. Raise the
+hard limit (e.g. `limits.conf`, or a shell started with a higher limit), or
+use a lower `ulimit -s` with a matching `max_stack_depth` kept safely below
+it (README uses 65520 / 60000; leave roughly 1+ MB of headroom).
+
 ## PostgreSQL reference tree
 
 `scripts/pg-reference.sh` materializes `crates/postgres-<version>-reference`

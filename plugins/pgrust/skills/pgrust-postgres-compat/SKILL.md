@@ -72,11 +72,12 @@ When the user asks to compare or bisect behavior:
    for the C tree. When that path is already a tracked git tree, the script
    reuses it without checking contents — local edits pass through, and a
    clean tree from another pin still passes HEAD-only checks. Before
-   diffing, resolve the locked path and confirm both cleanliness and pin:
+   diffing, resolve the locked path and confirm cleanliness plus lock pin:
    `ref="crates/postgres-$(sed -n 's/^version=//p' postgres-reference.lock)-reference"`,
-   then `git status -- "$ref"`, `git diff --quiet HEAD -- "$ref"`, and
-   `grep -F "AC_INIT([PostgreSQL], [$(sed -n 's/^version=//p' postgres-reference.lock)]" "$ref/configure.ac"`.
-   Treat `crates/postgres-*-reference/` as read-only.
+   then `git status -- "$ref"`, `git diff --quiet HEAD -- "$ref"`, and compare
+   `$ref` to a fresh extract of the lock's `url` after verifying the tarball
+   against the lock's `sha256=` (expect only the `scripts/pg-reference/`
+   overlay diffs). Treat `crates/postgres-*-reference/` as read-only.
 5. **Evidence layers** (see skill `pgrust-test-bench`):
    - Kani dual-execution proofs in `proofs/` (`USER_FACING_FUNCTIONS.tsv`)
    - Differential fuzzing / regression overlays under `regress/`

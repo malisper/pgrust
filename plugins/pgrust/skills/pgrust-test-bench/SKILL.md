@@ -82,9 +82,9 @@ Postgres, adjudicate).
   are no local edits: `git status -- crates/postgres-*-reference` and
   `git diff --quiet HEAD -- crates/postgres-*-reference`.
 - Do not edit it; overlays belong in `scripts/pg-reference/` and `regress/`.
-- Default regress corpus for tooling such as `scripts/pg-regress-fast.sh` is
-  the reference `src/test/regress` (see `scripts/pg-reference/README.md`).
-  Confirm the script exists on the branch before invoking it.
+- Overlays under `regress/` (e.g. `regress/isolation-overlay/`) are keyed to
+  the reference isolation / `src/test/regress` trees. For a runnable local
+  correctness suite in this repo, use `proofs/run-suite.sh` (see above).
 
 ## Benchmarks and PGO
 

@@ -126,6 +126,8 @@ CREATE TABLE events (id bigint, kind text, val double precision, at timestamp)
 
 1. Prefer tarball or Docker for “try pgrust”; browser for zero-install demos.
 2. Always set `ulimit -s 65520`, `RUST_MIN_STACK=33554432`, and
-   `max_stack_depth=60000` for the server command from the README.
+   `max_stack_depth=60000`, and pass `-k "$DATA_DIR"` (or another private
+   mode-0700 socket dir). The README's `-k /tmp` is unsafe with trust auth
+   on shared hosts.
 3. Verify with `select version()` and confirm the string contains `pgrust`.
 4. For source builds, switch to skill `pgrust-build`.
