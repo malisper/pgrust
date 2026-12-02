@@ -70,11 +70,13 @@ When the user asks to compare or bisect behavior:
    Postgres regressions.
 4. **Reference source.** Use `postgres-reference.lock` + `scripts/pg-reference.sh`
    for the C tree. When that path is already a tracked git tree, the script
-   reuses it without checking contents — local edits pass through. Before
-   diffing, confirm cleanliness with
-   `git status -- crates/postgres-*-reference` and
-   `git diff --quiet HEAD -- crates/postgres-*-reference`. Treat
-   `crates/postgres-*-reference/` as read-only.
+   reuses it without checking contents — local edits pass through, and a
+   clean tree from another pin still passes HEAD-only checks. Before
+   diffing, resolve the locked path and confirm both cleanliness and pin:
+   `ref="crates/postgres-$(sed -n 's/^version=//p' postgres-reference.lock)-reference"`,
+   then `git status -- "$ref"`, `git diff --quiet HEAD -- "$ref"`, and
+   `grep -F "AC_INIT([PostgreSQL], [$(sed -n 's/^version=//p' postgres-reference.lock)]" "$ref/configure.ac"`.
+   Treat `crates/postgres-*-reference/` as read-only.
 5. **Evidence layers** (see skill `pgrust-test-bench`):
    - Kani dual-execution proofs in `proofs/` (`USER_FACING_FUNCTIONS.tsv`)
    - Differential fuzzing / regression overlays under `regress/`

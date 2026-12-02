@@ -80,9 +80,10 @@ from the unpacked tree.
 # Pick a password; bind to loopback for local use.
 docker run -d --name pgrust -e POSTGRES_PASSWORD=change-me -p 127.0.0.1:5432:5432 malisper/pgrust:v0.4-beta || exit 1
 # docker run -d returns before init finishes; wait until ready (fail if the container exits).
+# The image ships psql only (no pg_isready) — probe with a simple query.
 ok=0
 for _ in $(seq 1 60); do
-  if docker exec pgrust pg_isready -U postgres >/dev/null 2>&1; then ok=1; break; fi
+  if docker exec pgrust psql -U postgres -c 'SELECT 1' >/dev/null 2>&1; then ok=1; break; fi
   [ "$(docker inspect -f '{{.State.Running}}' pgrust)" = true ] || {
     echo "pgrust container exited during init" >&2; docker logs pgrust >&2; exit 1; }
   sleep 1

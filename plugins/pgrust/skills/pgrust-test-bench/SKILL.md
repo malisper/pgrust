@@ -60,10 +60,14 @@ Manifest checks (run after editing `SUITE.tsv`):
 ( cd proofs && ./check-suite-names.py )         # optional --cache DIR
 ```
 
-Harnesses run **serially** (memory protocol). Scoreboard on stdout;
-`suite-results.tsv` for machine-readable rows. Rules: prove shipped code
-(path-deps), vendor C verbatim with documented shims, treat divergences as
-deliverables (reproduce on real C Postgres, adjudicate).
+Harnesses run **serially** (memory protocol in `proofs/run-suite.sh`):
+exactly one kani/cbmc solve at a time, with a 6 GiB RSS watchdog. Do **not**
+start the suite while another Kani job is already live on the host — the
+runner's memory budget assumes host-wide exclusivity, not just in-suite
+serialism. Scoreboard on stdout; `suite-results.tsv` for machine-readable
+rows. Rules: prove shipped code (path-deps), vendor C verbatim with
+documented shims, treat divergences as deliverables (reproduce on real C
+Postgres, adjudicate).
 
 ## Reference tree and regress
 
@@ -88,11 +92,14 @@ Public tree currently focuses on the **PGO training corpus** under
 `benchmarks/pgo/` (no local PGO rebuild script ships in this tree). That
 corpus is deliberately **not** the published measurement vector:
 
-- `lint-training-overlap.sh` enforces exact-form non-overlap against every
-  denylist (ClickBench / TPC-H / TPC-DS / OLTP) in all training files. Column-
-  blind analytical-skeleton matches fail as `NEAR-COPY` in non-`oltp-*` files;
-  the same skeleton matches in `oltp-*` files are printed as `NOTE` lines and
-  do not fail the lint (`benchmarks/pgo/README.md`, "The column-blind guard").
+- `lint-training-overlap.sh` enforces exact-form non-overlap where denylists
+  carry `-- pgo-lint: exact-sha256` lines (TPC-H / TPC-DS / OLTP) in all
+  training files, including `oltp-*`. The analytical denylist is skeletons
+  only (no exact hashes), so even a verbatim analytical benchmark query in an
+  `oltp-*` file produces only a `NOTE`, not an exact-form failure. Column-
+  blind skeleton matches fail as `NEAR-COPY` in non-`oltp-*` files; the same
+  matches in `oltp-*` are `NOTE` lines and do not fail the lint
+  (`benchmarks/pgo/README.md`, "The column-blind guard").
 - When quoting speedups (e.g. README ClickBench up to ~1,600× vs PostgreSQL on
   `c8g.4xlarge` with pgrcolumnar), state cold runs / instance type from the
   README and never train PGO on the measurement SQL.

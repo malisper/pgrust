@@ -59,14 +59,22 @@ Optional:
 ## Run the built server
 
 ```bash
-target/release/initdb -D /tmp/pgrust-data --no-locale --encoding UTF8 -U postgres
-ulimit -s 65520
-RUST_MIN_STACK=33554432 target/release/postgres -D /tmp/pgrust-data \
-  -k /tmp -p 5432 -c listen_addresses= -c io_method=sync -c max_stack_depth=60000
+DATA_DIR=$(mktemp -d) &&
+echo "DATA_DIR=$DATA_DIR" &&
+target/release/initdb -D "$DATA_DIR" --no-locale --encoding UTF8 -U postgres &&
+ulimit -s 65520 &&
+RUST_MIN_STACK=33554432 target/release/postgres -D "$DATA_DIR" \
+  -k "$DATA_DIR" -p 5432 \
+  -c listen_addresses= \
+  -c io_method=sync \
+  -c max_stack_depth=60000
 ```
 
-A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still works
-(same on-disk format). UTF-8 is the only server encoding for v0.4-beta.
+`mktemp -d` gives a fresh data directory (so a failed `initdb` cannot leave
+you on an old `/tmp/pgrust-data` cluster), and `-k "$DATA_DIR"` keeps the
+Unix socket private under that mode-0700 directory instead of world-writable
+`/tmp`. A UTF-8 data directory created by stock PostgreSQL 18 `initdb` still
+works (same on-disk format). UTF-8 is the only server encoding for v0.4-beta.
 
 ## PostgreSQL reference tree
 
