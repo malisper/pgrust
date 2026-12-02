@@ -92,14 +92,15 @@ Public tree currently focuses on the **PGO training corpus** under
 `benchmarks/pgo/` (no local PGO rebuild script ships in this tree). That
 corpus is deliberately **not** the published measurement vector:
 
-- `lint-training-overlap.sh` enforces exact-form non-overlap where denylists
-  carry `-- pgo-lint: exact-sha256` lines (TPC-H / TPC-DS / OLTP) in all
-  training files, including `oltp-*`. The analytical denylist is skeletons
-  only (no exact hashes), so even a verbatim analytical benchmark query in an
-  `oltp-*` file produces only a `NOTE`, not an exact-form failure. Column-
-  blind skeleton matches fail as `NEAR-COPY` in non-`oltp-*` files; the same
-  matches in `oltp-*` are `NOTE` lines and do not fail the lint
-  (`benchmarks/pgo/README.md`, "The column-blind guard").
+- `lint-training-overlap.sh` enforces exact-form non-overlap in all training
+  files, including `oltp-*`: (a) via `-- pgo-lint: exact-sha256` hash matches
+  for TPC-H / TPC-DS, and (b) via direct canonical-form matches against
+  plain-text denylist statements such as the OLTP templates. The analytical
+  denylist is skeletons only (no exact hashes), so even a verbatim analytical
+  benchmark query in an `oltp-*` file produces only a `NOTE`, not an
+  exact-form failure. Column-blind skeleton matches fail as `NEAR-COPY` in
+  non-`oltp-*` files; the same matches in `oltp-*` are `NOTE` lines and do
+  not fail the lint (`benchmarks/pgo/README.md`, "The column-blind guard").
 - When quoting speedups (e.g. README ClickBench up to ~1,600× vs PostgreSQL on
   `c8g.4xlarge` with pgrcolumnar), state cold runs / instance type from the
   README and never train PGO on the measurement SQL.
