@@ -165,7 +165,7 @@ supported="$(builder_platforms "$builder")"
 for p in "${norm[@]}"; do
 	if [ "${p#linux/}" != "$host_arch" ]; then
 		grep -q "$p" <<< "$supported" || die "builder cannot build $p (no QEMU binfmt). Install it once: docker run --privileged --rm tonistiigi/binfmt --install ${p#linux/}  (CI: docker/setup-qemu-action)"
-		log "note: $p is emulated with QEMU on this $host_arch host; a Rust release build is many times slower. For CI prefer a native runner per arch + --merge."
+		log "note: $p is cross-compiled on this $host_arch host (not emulated); only its runtime apt layer runs under QEMU, and its binary is not smoke-run here."
 	fi
 done
 
@@ -198,6 +198,11 @@ run docker buildx build "${builder_args[@]}" \
 
 if [ "$dry_run" = 0 ] && [ "$output" = load ]; then
 	for p in "${norm[@]}"; do
+		# Emulated (QEMU) runs of pgrust segfault; verify those on a native host/runner.
+		if [ "${p#linux/}" != "$host_arch" ]; then
+			log "skipping $p smoke run: emulated on this $host_arch host; verify on a native $p machine"
+			continue
+		fi
 		run docker run --rm --platform "$p" --entrypoint /usr/local/pgrust/bin/postgres "$image:${tags[0]}" --version
 	done
 fi

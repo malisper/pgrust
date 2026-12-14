@@ -150,7 +150,11 @@ fn main() {
     }
     build.compile("pgr_re2_shim");
 
-    let triplet_dir = format!("/usr/lib/{}-linux-gnu", std::env::consts::ARCH);
+    // Target arch, not the build script's own (consts::ARCH): a cross build
+    // (e.g. docker/pgrust/Dockerfile on an arm64 host for linux/amd64) must
+    // search the target's multiarch dir, never the host's.
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_else(|_| std::env::consts::ARCH.to_string());
+    let triplet_dir = format!("/usr/lib/{target_arch}-linux-gnu");
     for d in ["/usr/lib", "/usr/local/lib", "/opt/homebrew/lib", triplet_dir.as_str()] {
         lib_dirs.push(PathBuf::from(d));
     }
