@@ -463,3 +463,4 @@ test: modifytable-d4662-cte-values-nest
 test: modifytable-d4664-cte-merge-ref
 test: modifytable-d4673-cte-initplan-write
 test: lockrows-d4688-refbuild-feed
+test: drain-d2131-cte-anti-update

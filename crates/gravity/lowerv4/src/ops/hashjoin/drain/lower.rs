@@ -1141,6 +1141,9 @@ mod tests {
         /// D2131: the drain's rows into pipeline 3, the root, which holds the write (`bool`: a heap UPDATE, not the INSTEAD OF
         /// view UPDATE)
         RootWrite(bool),
+        /// D2131 L6 CTE-READ (issue #198): a RIGHT ANTI drain into CTE InitPlan 9's store (slot 3), which the root's heap
+        /// UPDATE reads as its source, as `Cr` says
+        CteRead(Cr),
         Cte(Option<u8>),
         Nest(Am),
         Rc2Probe,
@@ -1149,6 +1152,17 @@ mod tests {
         /// core-0187: no write, the drain (of this join type) into a HashAgg with no owner (a hashed set side group or
         /// DISTINCT: no partial form), pipeline 3 the root reading it
         AggEnd(JoinType),
+    }
+
+    /// How `W::CteRead`'s root reads the CTE's store.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Cr {
+        /// its CTE Scan as the root's source, the write's ROW_MARK_COPY row (range table index 3) entering there
+        Copy,
+        /// the same, but no COPY row enters in the root: its recheck would have no stored row of the CTE
+        NoCopy,
+        /// the same as `Copy`, the root reading the probe's spool (slot 1) too
+        Spool,
     }
 
     /// Build 0, the quiet RIGHT probe 1 into its spool 1, the drain 2 (its Drain op, a nest loop for `Nest`, a LIMIT for
@@ -1184,7 +1198,7 @@ mod tests {
             W::MergeView => write(Cmd::Merge, TargetKind::View, InsteadOf { insert: true, ..both }),
             W::MergeHeap(_) => write(Cmd::Merge, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             W::DrainedTarget(_) | W::DrainedSemi(_) | W::DrainedRouted => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
-            W::RootWrite(true) => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
+            W::RootWrite(true) | W::CteRead(_) => write(Cmd::Update, TargetKind::Heap, InsteadOf { update: false, delete: false, ..both }),
             _ => write(Cmd::Update, TargetKind::View, both),
         };
         let mark = |lock, ctid_col| RowMark { rti: 2, relid: 16384, mark: RowMarkType::ROW_MARK_REFERENCE, lock, wait: WaitPolicy::Block, parent: false, prti: 2, ctid_col, toid_col: 0 };
@@ -1200,6 +1214,11 @@ mod tests {
             W::LockMark => w.mark_descs = &*Box::leak(vec![mark(LockKind::Exclusive, 0)].into_boxed_slice()),
             W::OldCols => w.old_cols = &[(2, 2)],
             W::MarkJunk => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 4)].into_boxed_slice()),
+            W::CteRead(c) => {
+                let copy = RowMark { rti: 3, relid: 0, mark: RowMarkType::ROW_MARK_COPY, lock: LockKind::None, wait: WaitPolicy::Block, parent: false, prti: 3, ctid_col: 4, toid_col: 0 };
+                let marks = if c == Cr::NoCopy { vec![mark(LockKind::None, 0)] } else { vec![mark(LockKind::None, 0), copy] };
+                w.mark_descs = &*Box::leak(marks.into_boxed_slice());
+            }
             _ => w.mark_descs = &*Box::leak(vec![mark(LockKind::None, 0)].into_boxed_slice()),
         }
         let mut g = PipelineGraph::new(a);
@@ -1214,6 +1233,7 @@ mod tests {
         let jt = match v {
             W::DrainedTarget(_) => JoinType::JOIN_RIGHT_ANTI,
             W::DrainedSemi(_) | W::DrainedRouted => JoinType::JOIN_RIGHT_SEMI,
+            W::CteRead(_) => JoinType::JOIN_RIGHT_ANTI,
             W::AggEnd(jt) => jt,
             _ => JoinType::JOIN_RIGHT,
         };
@@ -1225,6 +1245,8 @@ mod tests {
         g.pipelines.push(k);
         let end = match v {
             W::RootWrite(_) => into(BreakerKind::Materialize, 3),
+            // the Drain op reads the probe's spool: a recheck's copy entry above the store has the probe below it too
+            W::CteRead(_) => into(BreakerKind::Materialize, 3).consuming(&[1]),
             W::AggEnd(_) => into(BreakerKind::HashAgg, 3),
             _ => sink(),
         };
@@ -1240,7 +1262,7 @@ mod tests {
         }
         d.push(Op::Project(nil));
         let mut w = Some(w);
-        if v != W::Read && !matches!(v, W::RootWrite(_) | W::AggEnd(_)) {
+        if v != W::Read && !matches!(v, W::RootWrite(_) | W::AggEnd(_) | W::CteRead(_)) {
             d.push(Op::Write(w.take().unwrap()));
         }
         g.pipelines.push(d);
@@ -1253,11 +1275,17 @@ mod tests {
             three.push(Op::Project(nil));
             g.root = 3;
         }
-        if let (W::RootWrite(_), Some(w)) = (v, w) {
-            three = PipelineNode::new(a, 5, Source::Breaker { slot: 3 }, sink());
+        if let (W::RootWrite(_) | W::CteRead(_), Some(w)) = (v, w) {
+            three = PipelineNode::new(a, 5, Source::Breaker { slot: 3 }, if v == W::CteRead(Cr::Spool) { sink().consuming(&[1]) } else { sink() });
             three.push(Op::Project(nil));
             three.push(Op::Write(w));
             g.root = 3;
+        }
+        if let W::CteRead(_) = v {
+            // the CTE Scan (plan node 50) forms the root's row from op 0 on: the COPY row's record and its entry
+            three.node_ops.push(gravity_decompose::graph::NodeOps { node_id: 50, first_op: 0, producer_top: false });
+            g.record_rows.push(gravity_decompose::ops::shared::record_row::RecordRow { scanrelid: 3, cols: ArenaVec::new_in(a), node_id: 50, named: 0, whole: 0 });
+            g.init_plans.push(InitPlan { plan_id: 9, pipeline: 2, link: SubLink::Cte, param: -1, params: ints, slot: Some(3), volatility: Volatility::Immutable, raise_free: true, parallel_safe: true, attach: -1 });
         }
         g.pipelines.push(three);
         if let W::Cte(slot) = v {
@@ -1398,6 +1426,21 @@ mod tests {
         let n5 = |v| with(v, |gx| gx.spool_refusal(1, 2, 0) == Some(N5));
         assert!(!n5(W::RootWrite(false)), "an INSTEAD OF view UPDATE in the root");
         assert!(n5(W::RootWrite(true)), "a heap UPDATE in the root");
+    }
+
+    /// D2131 L6 CTE-READ (issue #198, Langfuse's `WITH pc AS (INSERT .. WHERE NOT EXISTS (..) RETURNING ..) UPDATE ..
+    /// FROM pc`): a heap UPDATE in the root that reads the drain's rows only through the CTE's store, its recheck entering
+    /// at the CTE row's COPY mark above the probe and the drain, is no N5 (nothing else names the shape). The property N5
+    /// keeps stays: with no COPY row entering in the root (a recheck that could run the drain's pipelines again), or a root
+    /// that reads the probe's spool beside the store, N5 still names it, as for the drain's rows straight into the write.
+    #[test]
+    fn n5_skips_a_root_write_reading_the_drain_only_through_a_cte_store() {
+        let spool = |c| with(W::CteRead(c), |gx| gx.spool_refusal(1, 2, 0));
+        assert_eq!(with(W::CteRead(Cr::Copy), |gx| (gx.free_write(3, 2), gx.free_write(2, 2))), (Some(1), None), "the root's write, op 1, freed");
+        assert_eq!(spool(Cr::Copy), None);
+        assert_eq!(spool(Cr::NoCopy), Some(N5), "no COPY row enters in the root");
+        assert_eq!(spool(Cr::Spool), Some(N5), "the root reads the probe's spool too");
+        assert_eq!(with(W::RootWrite(true), |gx| gx.free_write(3, 2)), None, "the drain's rows into the write with no CTE between");
     }
 
     /// The name A2a refuses by is join/drain_spool.rs's own (A2END): a change there fails here.

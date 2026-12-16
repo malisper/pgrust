@@ -114,6 +114,17 @@ impl Gx<'_, '_> {
     ///   is built before the first write, so the rows written are PostgreSQL's and only their order differs (DECISIONS
     ///   6b); N1 keeps a probe that acts. Witnesses e2e/gravity/v5/modifytable_d3738_django_m2m.sql, isolation
     ///   modifytable-d3738-django-m2m.
+    /// - L6 CTE-READ (D2131, issue #198: Langfuse's backfill migration, `WITH pc AS (INSERT .. SELECT .. WHERE NOT EXISTS
+    ///   (..) RETURNING ..) UPDATE scores .. FROM pc`, the CTE's plan a Hash Right Anti Join): the statement's own UPDATE /
+    ///   DELETE in the root pipeline over spooled drain `d` that ends in a CTE's store (`cte_read`), every counted CTE but
+    ///   `d` LATE. The root reads the drain's rows only through that store: no slot it reads is of a life the probe, a
+    ///   pipeline between or the drain feeds but the store itself, so its positions are its own scans' and none comes
+    ///   through the spool. Its recheck enters at the CTE row's copy entry (its ROW_MARK_COPY mark: rerun/epq/copy_row.rs
+    ///   `boundary`), below which the probe and the drain sit (`upstream`: `recheck_skip`, never rerun), as PostgreSQL's
+    ///   EvalPlanQual hands the CTE Scan its stored row and never runs the CTE again. So nothing the spool changes (the probe
+    ///   run whole before the drain's first row, which a RIGHT ANTI drain does in PostgreSQL too, and the drained records'
+    ///   order) reaches the write but the order of the store's rows, which A2END's Materialize arm already takes as free
+    ///   (`order_free`; DECISIONS 6b). `d`'s own write, if any, is L1's. Witness isolation drain-d2131-cte-anti-update.
     pub(crate) fn free_write(&self, q: usize, d: usize) -> Option<usize> {
         let ps = self.pipelines();
         // a pipeline with no write has nothing to free (row A2a's kinds all hold one)
@@ -136,11 +147,51 @@ impl Gx<'_, '_> {
         };
         // L5 SEMI-PROBE-DRAIN
         let semi_probe = || q == self.graph.root as usize && ctes.is_empty() && super::lower::semi_probe(self, q) == Some(d) && a2a().is_some();
+        // L6 CTE-READ
+        let cte_read = || {
+            let after = self.after_emit();
+            q == self.graph.root as usize && ctes.iter().all(|&k| k == d || after.contains(&k) || self.built_whole(k, d)) && self.cte_read(q, d)
+        };
         // D3800 HELD (nestfast): or the drain's own UPDATE / DELETE over its held row (`held_write`)
         match own_a2a() || root_a2a() || cte_post() || semi_probe() {
             true => a2a(),
-            false => apart().then_some(j).or_else(|| self.held_write(q).filter(|_| q == d)),
+            false => (apart() || cte_read()).then_some(j).or_else(|| self.held_write(q).filter(|_| q == d)),
         }
+    }
+
+    /// L6 CTE-READ (`free_write`): pipeline `q`'s UPDATE / DELETE reads spooled drain `d`'s rows only through the CTE store
+    /// `d` ends in, and its recheck never reruns the drain's pipelines. `d` is a CTE's producer ending in its store
+    /// (nest.cte); `q` runs after it; every slot `q` reads (its source, its probes', nests' and SubPlans' slots: decompose
+    /// breakers.rs `embed`) is that store or of a life fed by no pipeline from `d`'s probe `k` to `d` (px.rs `feeds`); and
+    /// the write's ROW_MARK_COPY mark of the CTE Scan enters in `q` (rerun/epq/marks.rs `own_copy_at`) above both `k` and
+    /// `d` (copy_row.rs `upstream`: the producers a recheck through that entry never reruns).
+    fn cte_read(&self, q: usize, d: usize) -> bool {
+        use types_nodes::plannodes::RowMarkType;
+        let ps = self.pipelines();
+        let store = self.cte_write(d) && self.end_kind(d) == EndKind::Breaker(BreakerKind::Materialize) && self.spool_kind(d) == KindId::NestCte;
+        let Some(slot) = ps[d].desc.produces().filter(|_| store && q > d) else { return false };
+        let Some(Op::Write(w)) = ps[q].ops.iter().find(|o| matches!(o, Op::Write(_))) else { return false };
+        if !matches!(w.cmd, gravity_program::Cmd::Update | gravity_program::Cmd::Delete) {
+            return false;
+        }
+        let probe = ps[d].ops.iter().find_map(|o| if let Op::Join(JoinDesc::Drain { matches, .. }) = o { self.life_of(d, *matches) } else { None });
+        let Some(k) = probe.map(|l| usize::from(l.0)).filter(|&k| k < d) else { return false };
+        let src = if let Source::Breaker { slot } = ps[q].source { Some(slot) } else { None };
+        let mut reads = ps[q].desc.consumes.iter().copied().chain(src).map(|s| (s, self.life_of(q, s).map(|l| usize::from(l.0))));
+        let apart = reads.all(|(s, life)| match life {
+            Some(l) if l == d => s == slot,
+            Some(l) => (k..=d).all(|x| !crate::frame::px::feeds(self, l, x)),
+            None => false,
+        });
+        let entered = || {
+            w.mark_descs.iter().filter(|m| m.mark == RowMarkType::ROW_MARK_COPY).any(|m| {
+                crate::rerun::epq::marks::own_copy_at(self, q, m.rti).is_some_and(|at| {
+                    let below = crate::rerun::epq::copy_row::upstream(self, q, at);
+                    below.contains(&k) && below.contains(&d)
+                })
+            })
+        };
+        apart && self.life_of(q, slot) == Some(gravity_program::LifeId(d as u16)) && entered()
     }
 
     /// D3800 (River's JobSchedule at 5 jobs a run over River's job table: Update -> Nested Loop (Hash Right Join (the

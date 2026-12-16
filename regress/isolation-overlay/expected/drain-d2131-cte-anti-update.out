@@ -1,0 +1,300 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s2plan
+step s2plan: 
+ EXPLAIN (COSTS OFF) WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+
+QUERY PLAN                                                                                                   
+-------------------------------------------------------------------------------------------------------------
+Update on dca_scores                                                                                         
+  CTE pc                                                                                                     
+    ->  Insert on dca_configs                                                                                
+          ->  Subquery Scan on "*SELECT*"                                                                    
+                ->  Hash Right Anti Join                                                                     
+                      Hash Cond: (sc.project_id = dca_scores_1.project_id)                                   
+                      ->  Seq Scan on dca_configs sc                                                         
+                            Filter: (name = 'manual-score'::text)                                            
+                      ->  Hash                                                                               
+                            ->  Unique                                                                       
+                                  ->  Sort                                                                   
+                                        Sort Key: dca_scores_1.project_id                                    
+                                        ->  Seq Scan on dca_scores dca_scores_1                              
+                                              Filter: ((config_id IS NULL) AND (name = 'manual-score'::text))
+  ->  Nested Loop                                                                                            
+        Join Filter: (dca_scores.project_id = pc.project_id)                                                 
+        ->  CTE Scan on pc                                                                                   
+        ->  Seq Scan on dca_scores                                                                           
+              Filter: (name = 'manual-score'::text)                                                          
+(19 rows)
+
+
+starting permutation: s2a s2chk s2cfg
+step s2a: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+
+step s2chk: 
+ SELECT s.id, s.project_id, s.name, s.config_id IS NOT NULL AS has_config, s.config_id = c.id AS linked
+ FROM dca_scores s LEFT JOIN dca_configs c ON c.project_id = s.project_id AND c.name = 'manual-score'
+ ORDER BY s.id;
+
+id|project_id|name        |has_config|linked
+--+----------+------------+----------+------
+ 1|p1        |manual-score|t         |t     
+ 2|p1        |manual-score|t         |t     
+ 3|p2        |manual-score|t         |t     
+ 4|p2        |other       |f         |      
+ 5|p3        |manual-score|f         |      
+(5 rows)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    1
+(3 rows)
+
+
+starting permutation: s2b s2chk s2cfg
+step s2b: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+
+step s2chk: 
+ SELECT s.id, s.project_id, s.name, s.config_id IS NOT NULL AS has_config, s.config_id = c.id AS linked
+ FROM dca_scores s LEFT JOIN dca_configs c ON c.project_id = s.project_id AND c.name = 'manual-score'
+ ORDER BY s.id;
+
+id|project_id|name        |has_config|linked
+--+----------+------------+----------+------
+ 1|p1        |manual-score|t         |t     
+ 2|p1        |manual-score|t         |t     
+ 3|p2        |manual-score|t         |t     
+ 4|p2        |other       |f         |      
+ 5|p3        |manual-score|t         |t     
+ 5|p3        |manual-score|t         |f     
+(6 rows)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    2
+(3 rows)
+
+
+starting permutation: s2c s2cfg
+step s2c: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ SELECT count(*) FROM pc;
+
+count
+-----
+    2
+(1 row)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    1
+(3 rows)
+
+
+starting permutation: s2d s2cfg
+step s2d: WITH c AS (INSERT INTO dca_configs VALUES ('cfg-x', 'px', 'manual-score') RETURNING id) SELECT count(*) FROM c;
+count
+-----
+    1
+(1 row)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p3        |manual-score|    1
+px        |manual-score|    1
+(2 rows)
+
+
+starting permutation: s2mat s2mchk
+step s2mat: 
+ WITH pc AS MATERIALIZED (
+   SELECT s.project_id
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id))
+ UPDATE dca_scores SET config_id = 'cfg-' || pc.project_id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+
+step s2mchk: SELECT id, project_id, name, config_id FROM dca_scores ORDER BY id;
+id|project_id|name        |config_id
+--+----------+------------+---------
+ 1|p1        |manual-score|cfg-p1   
+ 2|p1        |manual-score|cfg-p1   
+ 3|p2        |manual-score|cfg-p2   
+ 4|p2        |other       |         
+ 5|p3        |manual-score|         
+(5 rows)
+
+
+starting permutation: s1b s1name s2a s1c s2chk s2cfg
+step s1b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1name: UPDATE dca_scores SET name = 'other' WHERE id = 1;
+step s2a: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+ <waiting ...>
+step s1c: COMMIT;
+step s2a: <... completed>
+step s2chk: 
+ SELECT s.id, s.project_id, s.name, s.config_id IS NOT NULL AS has_config, s.config_id = c.id AS linked
+ FROM dca_scores s LEFT JOIN dca_configs c ON c.project_id = s.project_id AND c.name = 'manual-score'
+ ORDER BY s.id;
+
+id|project_id|name        |has_config|linked
+--+----------+------------+----------+------
+ 1|p1        |other       |f         |      
+ 2|p1        |manual-score|t         |t     
+ 3|p2        |manual-score|t         |t     
+ 4|p2        |other       |f         |      
+ 5|p3        |manual-score|f         |      
+(5 rows)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    1
+(3 rows)
+
+
+starting permutation: s1b s1move s2a s1c s2chk s2cfg
+step s1b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1move: UPDATE dca_scores SET project_id = 'p2' WHERE id = 1;
+step s2a: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+ <waiting ...>
+step s1c: COMMIT;
+step s2a: <... completed>
+step s2chk: 
+ SELECT s.id, s.project_id, s.name, s.config_id IS NOT NULL AS has_config, s.config_id = c.id AS linked
+ FROM dca_scores s LEFT JOIN dca_configs c ON c.project_id = s.project_id AND c.name = 'manual-score'
+ ORDER BY s.id;
+
+id|project_id|name        |has_config|linked
+--+----------+------------+----------+------
+ 1|p2        |manual-score|f         |      
+ 2|p1        |manual-score|t         |t     
+ 3|p2        |manual-score|t         |t     
+ 4|p2        |other       |f         |      
+ 5|p3        |manual-score|f         |      
+(5 rows)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    1
+(3 rows)
+
+
+starting permutation: s1b s1del s2a s1c s2chk s2cfg
+step s1b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1del: DELETE FROM dca_scores WHERE id = 2;
+step s2a: 
+ WITH pc AS (
+   INSERT INTO dca_configs (id, project_id, name)
+   SELECT md5(random()::text || s.project_id), s.project_id, 'manual-score'
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id)
+   RETURNING id, project_id)
+ UPDATE dca_scores SET config_id = pc.id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+ <waiting ...>
+step s1c: COMMIT;
+step s2a: <... completed>
+step s2chk: 
+ SELECT s.id, s.project_id, s.name, s.config_id IS NOT NULL AS has_config, s.config_id = c.id AS linked
+ FROM dca_scores s LEFT JOIN dca_configs c ON c.project_id = s.project_id AND c.name = 'manual-score'
+ ORDER BY s.id;
+
+id|project_id|name        |has_config|linked
+--+----------+------------+----------+------
+ 1|p1        |manual-score|t         |t     
+ 3|p2        |manual-score|t         |t     
+ 4|p2        |other       |f         |      
+ 5|p3        |manual-score|f         |      
+(4 rows)
+
+step s2cfg: SELECT project_id, name, count(*) FROM dca_configs GROUP BY project_id, name ORDER BY project_id;
+project_id|name        |count
+----------+------------+-----
+p1        |manual-score|    1
+p2        |manual-score|    1
+p3        |manual-score|    1
+(3 rows)
+
+
+starting permutation: s1b s1move s2mat s1c s2mchk
+step s1b: BEGIN ISOLATION LEVEL READ COMMITTED;
+step s1move: UPDATE dca_scores SET project_id = 'p2' WHERE id = 1;
+step s2mat: 
+ WITH pc AS MATERIALIZED (
+   SELECT s.project_id
+   FROM (SELECT DISTINCT project_id FROM dca_scores WHERE name = 'manual-score' AND config_id IS NULL) s
+   WHERE NOT EXISTS (SELECT 1 FROM dca_configs sc WHERE sc.name = 'manual-score' AND sc.project_id = s.project_id))
+ UPDATE dca_scores SET config_id = 'cfg-' || pc.project_id FROM pc
+ WHERE dca_scores.project_id = pc.project_id AND dca_scores.name = 'manual-score';
+ <waiting ...>
+step s1c: COMMIT;
+step s2mat: <... completed>
+step s2mchk: SELECT id, project_id, name, config_id FROM dca_scores ORDER BY id;
+id|project_id|name        |config_id
+--+----------+------------+---------
+ 1|p2        |manual-score|         
+ 2|p1        |manual-score|cfg-p1   
+ 3|p2        |manual-score|cfg-p2   
+ 4|p2        |other       |         
+ 5|p3        |manual-score|         
+(5 rows)
+
