@@ -288,6 +288,9 @@ To achieve that goal, we're taking several different approaches:
    testing of pgrust to battle test pgrust.
 3. We're doing aggressive differential fuzz testing to ensure pgrust's
    behavior is identical to Postgres's.
+4. The upstream PostgreSQL 18.6 regression and isolation suites are included
+   under `crates/postgres-18.6-reference/src/test/`; see
+   [`regress/README.md`](regress/README.md) for layout and overlay details.
 
 ## Unsafe Code
 
