@@ -9,7 +9,7 @@
 
 pub mod incremental;
 
-use stack_depth::check_stack_depth;
+use stack_depth::check_stack_depth_weighted;
 use types_error::PgResult;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -453,7 +453,13 @@ impl<'a> JsonLex<'a> {
 
     // C: json_errdetail. The `%.*s` specifier prints the current token verbatim.
     pub fn errdetail(&self, error: JsonError) -> String {
-        errdetail_for(
+        String::from_utf8_lossy(&self.errdetail_bytes(error)).into_owned()
+    }
+
+    // The `%.*s` token bytes verbatim (non-UTF-8 input reaches the wire as C
+    // sends it).
+    pub fn errdetail_bytes(&self, error: JsonError) -> Vec<u8> {
+        errdetail_for_bytes(
             error,
             self.current_token(),
             self.input.get(self.token_terminator).copied(),
@@ -461,7 +467,7 @@ impl<'a> JsonLex<'a> {
     }
 
     // C: report_json_context — the "JSON data, line N: ..." errcontext line.
-    pub fn errcontext(&self) -> String {
+    pub fn errcontext(&self) -> Vec<u8> {
         let line_start = self.line_start;
         let context_end = self.token_terminator;
         let mut context_start = line_start;
@@ -480,7 +486,7 @@ impl<'a> JsonLex<'a> {
             context_start = line_start;
         }
 
-        let ctxt = String::from_utf8_lossy(&self.input[context_start..context_end]);
+        let ctxt = &self.input[context_start..context_end];
         let prefix = if context_start > line_start { "..." } else { "" };
         let suffix = if self.token_type != JsonToken::End
             && context_end < self.input.len()
@@ -492,10 +498,10 @@ impl<'a> JsonLex<'a> {
             ""
         };
 
-        format!(
-            "JSON data, line {}: {}{}{}",
-            self.line_number, prefix, ctxt, suffix
-        )
+        let mut out = format!("JSON data, line {}: {}", self.line_number, prefix).into_bytes();
+        out.extend_from_slice(ctxt);
+        out.extend_from_slice(suffix.as_bytes());
+        out
     }
 }
 
@@ -509,64 +515,69 @@ pub(crate) fn errdetail_for(
     token: &[u8],
     byte_at_terminator: Option<u8>,
 ) -> String {
-    let tok = || String::from_utf8_lossy(token);
+    String::from_utf8_lossy(&errdetail_for_bytes(error, token, byte_at_terminator)).into_owned()
+}
+
+fn errdetail_for_bytes(error: JsonError, token: &[u8], byte_at_terminator: Option<u8>) -> Vec<u8> {
+    // C's %.*s stops at the first NUL of the token (jsonapi.c json_token_error).
+    let token = &token[..token.iter().position(|&b| b == 0).unwrap_or(token.len())];
+    let quoted = |prefix: &str, suffix: &str| {
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(prefix.len() + token.len() + suffix.len());
+        out.extend_from_slice(prefix.as_bytes());
+        out.extend_from_slice(token);
+        out.extend_from_slice(suffix.as_bytes());
+        out
+    };
+    let lit = |b: &[u8]| {
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(b.len());
+        out.extend_from_slice(b);
+        out
+    };
     match error {
-        JsonError::EscapingInvalid => {
-            format!("Escape sequence \"\\{}\" is invalid.", tok())
-        }
+        JsonError::EscapingInvalid => quoted("Escape sequence \"\\", "\" is invalid."),
         JsonError::EscapingRequired => format!(
             "Character with value 0x{:02x} must be escaped.",
             byte_at_terminator.unwrap_or(0)
-        ),
-        JsonError::ExpectedEnd => {
-            format!("Expected end of input, but found \"{}\".", tok())
-        }
+        )
+        .into_bytes(),
+        JsonError::ExpectedEnd => quoted("Expected end of input, but found \"", "\"."),
         JsonError::ExpectedArrayFirst => {
-            format!("Expected array element or \"]\", but found \"{}\".", tok())
+            quoted("Expected array element or \"]\", but found \"", "\".")
         }
-        JsonError::ExpectedArrayNext => {
-            format!("Expected \",\" or \"]\", but found \"{}\".", tok())
-        }
-        JsonError::ExpectedColon => {
-            format!("Expected \":\", but found \"{}\".", tok())
-        }
-        JsonError::ExpectedJson => {
-            format!("Expected JSON value, but found \"{}\".", tok())
-        }
-        JsonError::ExpectedMore => "The input string ended unexpectedly.".to_string(),
+        JsonError::ExpectedArrayNext => quoted("Expected \",\" or \"]\", but found \"", "\"."),
+        JsonError::ExpectedColon => quoted("Expected \":\", but found \"", "\"."),
+        JsonError::ExpectedJson => quoted("Expected JSON value, but found \"", "\"."),
+        JsonError::ExpectedMore => lit(b"The input string ended unexpectedly."),
         JsonError::ExpectedObjectFirst => {
-            format!("Expected string or \"}}\", but found \"{}\".", tok())
+            quoted("Expected string or \"}\", but found \"", "\".")
         }
-        JsonError::ExpectedObjectNext => {
-            format!("Expected \",\" or \"}}\", but found \"{}\".", tok())
-        }
-        JsonError::ExpectedString => {
-            format!("Expected string, but found \"{}\".", tok())
-        }
-        JsonError::InvalidToken => format!("Token \"{}\" is invalid.", tok()),
-        JsonError::UnicodeCodePointZero => {
-            "\\u0000 cannot be converted to text.".to_string()
-        }
+        JsonError::ExpectedObjectNext => quoted("Expected \",\" or \"}\", but found \"", "\"."),
+        JsonError::ExpectedString => quoted("Expected string, but found \"", "\"."),
+        JsonError::InvalidToken => quoted("Token \"", "\" is invalid."),
+        JsonError::UnicodeCodePointZero => lit(b"\\u0000 cannot be converted to text."),
         JsonError::UnicodeEscapeFormat => {
-            "\"\\u\" must be followed by four hexadecimal digits.".to_string()
+            lit(b"\"\\u\" must be followed by four hexadecimal digits.")
         }
         JsonError::UnicodeHighSurrogate => {
-            "Unicode high surrogate must not follow a high surrogate.".to_string()
+            lit(b"Unicode high surrogate must not follow a high surrogate.")
         }
         JsonError::UnicodeLowSurrogate => {
-            "Unicode low surrogate must follow a high surrogate.".to_string()
+            lit(b"Unicode low surrogate must follow a high surrogate.")
         }
         JsonError::UnicodeUntranslatable => format!(
             "Unicode escape value could not be translated to the server's encoding {}.",
             mbutils::GetDatabaseEncodingName()
-        ),
+        )
+        .into_bytes(),
         JsonError::NestingTooDeep => {
-            "JSON nested too deep, maximum permitted depth is 6400.".to_string()
+            lit(b"JSON nested too deep, maximum permitted depth is 6400.")
         }
         // C: JSON_INCOMPLETE falls through the switch to the "unexpected
         // json parse error type: %d" fallback (JsonParseErrorType value 1).
-        JsonError::Incomplete => "unexpected json parse error type: 1".to_string(),
-        JsonError::SemActionFailed | JsonError::Success => String::new(),
+        JsonError::Incomplete => lit(b"unexpected json parse error type: 1"),
+        JsonError::SemActionFailed | JsonError::Success => Vec::new(),
     }
 }
 
@@ -617,7 +628,8 @@ fn parse_object_field(lex: &mut JsonLex<'_>) -> PgResult<JsonError> {
 }
 
 fn parse_object(lex: &mut JsonLex<'_>) -> PgResult<JsonError> {
-    check_stack_depth()?;
+    // D3103: native-heavy on wasm32 (~6 engine bytes per shadow byte), so it charges the weighted depth.
+    check_stack_depth_weighted()?;
 
     let r = lex.lex();
     if r != JsonError::Success {
@@ -656,7 +668,8 @@ fn parse_array_element(lex: &mut JsonLex<'_>) -> PgResult<JsonError> {
 }
 
 fn parse_array(lex: &mut JsonLex<'_>) -> PgResult<JsonError> {
-    check_stack_depth()?;
+    // D3103: native-heavy on wasm32 (~6 engine bytes per shadow byte), so it charges the weighted depth.
+    check_stack_depth_weighted()?;
 
     let mut result = lex.lex_expect(ParseCtx::ArrayStart, JsonToken::ArrayStart);
     if result == JsonError::Success && lex.token_type != JsonToken::ArrayEnd {
@@ -877,7 +890,7 @@ impl<'src, 'mcx> JsonLexDe<'src, 'mcx> {
                     // Backend lexers carry GetDatabaseEncoding(); a frontend
                     // caller (parse_manifest) names UTF8 (jsonapi.c:2136).
                     if ch <= 0x7F {
-                        self.strval.push(ch as u8);
+                        mcx::vec_append_bytes(&mut self.strval, &[ch as u8])?;
                     } else if self.lex.encoding == wchar::PG_UTF8 {
                         let mut buf = [0u8; 4];
                         wchar::unicode_to_utf8(ch, &mut buf);
@@ -901,18 +914,20 @@ impl<'src, 'mcx> JsonLexDe<'src, 'mcx> {
                             .lex
                             .fail_at_char_end(s, JsonError::UnicodeLowSurrogate));
                     }
-                    match input[s] {
-                        c @ (b'"' | b'\\' | b'/') => self.strval.push(c),
-                        b'b' => self.strval.push(0x08),
-                        b'f' => self.strval.push(0x0c),
-                        b'n' => self.strval.push(b'\n'),
-                        b'r' => self.strval.push(b'\r'),
-                        b't' => self.strval.push(b'\t'),
+                    // appendStringInfoChar (jsonapi.c:2176): growth clamps at MaxAllocSize.
+                    let esc = match input[s] {
+                        c @ (b'"' | b'\\' | b'/') => c,
+                        b'b' => 0x08,
+                        b'f' => 0x0c,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
                         _ => {
                             self.lex.token_start = Some(s);
                             return Ok(self.lex.fail_at_char_end(s, JsonError::EscapingInvalid));
                         }
-                    }
+                    };
+                    mcx::vec_append_bytes(&mut self.strval, &[esc])?;
                 }
             } else {
                 if hi_surrogate != -1 {
@@ -1046,7 +1061,8 @@ fn parse_object_sem<'mcx>(
     lex: &mut JsonLexDe<'_, 'mcx>,
     sem: &mut impl JsonSem<'mcx>,
 ) -> PgResult<JsonError> {
-    check_stack_depth()?;
+    // D3103: native-heavy on wasm32 (~6 engine bytes per shadow byte), so it charges the weighted depth.
+    check_stack_depth_weighted()?;
 
     if !sem.object_start(&lex.lex)? {
         return Ok(JsonError::SemActionFailed);
@@ -1115,7 +1131,8 @@ fn parse_array_sem<'mcx>(
     lex: &mut JsonLexDe<'_, 'mcx>,
     sem: &mut impl JsonSem<'mcx>,
 ) -> PgResult<JsonError> {
-    check_stack_depth()?;
+    // D3103: native-heavy on wasm32 (~6 engine bytes per shadow byte), so it charges the weighted depth.
+    check_stack_depth_weighted()?;
 
     if !sem.array_start(&lex.lex)? {
         return Ok(JsonError::SemActionFailed);

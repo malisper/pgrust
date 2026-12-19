@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [dependencies]
 rustc-hash = "2"
+hashfn = { path = "../../common/hashfn" }
 datum = { path = "../../_support/types/datum" }
 mcx = { path = "../../_support/mcx" }
 types_core = { path = "../../_support/types/types_core" }
@@ -21,6 +22,7 @@ types_scan = { path = "../../_support/types/types_scan" }
 types_tuple = { path = "../../_support/types/types_tuple" }
 rel_vocab = { path = "../../_support/types/rel_vocab" }
 pgclient = { path = "../../interfaces/pgclient" }
+ipc = { path = "../../backend/storage/ipc/ipc" }
 pg_b64 = { path = "../../common/base64" }
 elog = { path = "../../backend/utils/error/elog" }
 dfmgr = { path = "../../backend/utils/fmgr/dfmgr" }

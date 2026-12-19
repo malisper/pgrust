@@ -7,7 +7,7 @@ use ::mcx::{Mcx, PgVec};
 use ::nbtree::itup::{index_form_tuple, index_getattr, maxalign, ItupBuf};
 use ::types_core::{
     AttrNumber, BlockNumber, ForkNumber, InvalidBlockNumber, OffsetNumber,
-    XLogRecPtr, BLCKSZ, RELPERSISTENCE_TEMP,
+    XLogRecPtr, RELPERSISTENCE_TEMP,
 };
 use ::types_error::{PgError, PgResult, ERRCODE_INDEX_CORRUPTED, ERRCODE_INTERNAL_ERROR};
 use ::types_gist::{
@@ -160,7 +160,7 @@ pub fn gistcheckpage(rel: &Relation<'_>, pin: &BufferPin) -> PgResult<()> {
             pin.block_number()
         )));
     }
-    if BLCKSZ - page.pd_special() as usize != ::types_gist::SizeOfGistPageOpaque {
+    if page.special_size() as usize != ::types_gist::SizeOfGistPageOpaque {
         return Err(index_corrupted(format!(
             "index \"{}\" contains corrupted page at block {}",
             rel.name(),
@@ -249,7 +249,7 @@ pub fn gistextractpage<'mcx>(
     page: &PageRef<'_>,
 ) -> PgResult<Vec<ItupBuf<'mcx>>> {
     let maxoff = page.max_offset_number();
-    let mut itvec = Vec::with_capacity(maxoff as usize);
+    let mut itvec = ::mcx::std_vec_with_capacity("access", maxoff as usize)?;
     for i in FirstOffsetNumber..=maxoff {
         itvec.push(copy_page_item(mcx, page, i)?);
     }
@@ -382,7 +382,7 @@ pub fn gistMakeUnionItVec(
         // union's evec is DENSE 0-based (unlike picksplit's 1-based vector).
         let mut evec = GistEntryVector {
             n: 0,
-            vector: Vec::with_capacity(itvec.len() + 2),
+            vector: ::mcx::std_vec_with_capacity("access", itvec.len() + 2)?,
         };
         for &it in itvec {
             let (datum, is_null) = gist_index_getattr(it, i + 1, giststate);
@@ -756,6 +756,7 @@ pub fn gistPageRecyclable(page: &PageRef<'_>) -> PgResult<bool> {
 #[cfg(test)]
 mod page_recyclable_tests {
     use super::*;
+    use ::types_core::BLCKSZ;
     use ::types_core::xact::FullTransactionId;
     use ::types_storage::bufpage::PageMut;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -806,6 +807,7 @@ mod page_recyclable_tests {
 #[cfg(test)]
 mod copy_page_item_tests {
     use super::*;
+    use ::types_core::BLCKSZ;
     use ::mcx::MemoryContext;
     use ::types_storage::bufpage::PageMut;
 

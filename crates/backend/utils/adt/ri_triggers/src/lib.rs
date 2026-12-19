@@ -97,8 +97,13 @@ struct RiConstraintInfo {
 
 fn cache_mcx() -> &'static MemoryContext {
     thread_local! {
-        static CTX: &'static MemoryContext = {
+        static CTX: core::cell::Cell<Option<&'static MemoryContext>> = const { core::cell::Cell::new(None) };
+    }
+    CTX.with(|c| match c.get() {
+        Some(cx) => cx,
+        None => {
             let cx = ::mcx::session_root("RI cache context");
+            c.set(Some(cx));
             // LIFO: empty the droppy TLS caches before the context is freed.
             ::mcx::register_session_cleanup(Box::new(|| {
                 RI_CONSTRAINT_CACHE.with(|c| drop(c.borrow_mut().take()));
@@ -106,11 +111,12 @@ fn cache_mcx() -> &'static MemoryContext {
                 // The syscache callback list is session-scoped too, so the
                 // next session on this thread must re-register.
                 RI_HASHTABLES_BUILT.with(|f| f.set(false));
+                // D4682: and the root's slot: a reused thread's next session makes a new one.
+                let _ = CTX.try_with(|c| c.set(None));
             }));
             cx
-        };
-    }
-    CTX.with(|c| *c)
+        }
+    })
 }
 
 thread_local! {
@@ -264,6 +270,7 @@ pub fn init_seams() {
     ri_triggers_seams::ri_initial_check::set(RI_Initial_Check);
     ri_triggers_seams::ri_fkey_fk_upd_check_required::set(RI_FKey_fk_upd_check_required);
     ri_triggers_seams::ri_fkey_pk_upd_check_required::set(RI_FKey_pk_upd_check_required);
+    ri_triggers_seams::ri_fkey_stmt_check_required::set(RI_FKey_stmt_check_required);
     ri_triggers_seams::ri_partition_remove_check::set(RI_PartitionRemove_Check);
 }
 
@@ -975,13 +982,33 @@ fn ri_Check_Pk_Match<'mcx>(
     Ok(found)
 }
 
-fn ri_initial_check_allowed(pk_rel: &Relation<'_>, fk_rel: &Relation<'_>) -> PgResult<bool> {
-    let userid = miscinit::GetUserId();
+// ExecCheckOneRelPerms over an RTE whose selectedCols are the key columns:
+// table-level SELECT, else SELECT on every key column.
+fn ri_initial_check_select_ok(rel: &Relation<'_>, attnums: &[i16], userid: Oid) -> PgResult<bool> {
     let select = types_nodes::parsenodes::ACL_SELECT;
-    if aclchk_seams::pg_class_aclcheck_ext::call(pk_rel.rd_id, userid, select)?.0 != ACLCHECK_OK {
+    if aclchk_seams::pg_class_aclcheck_ext::call(rel.rd_id, userid, select)?.0 == ACLCHECK_OK {
+        return Ok(true);
+    }
+    for &attnum in attnums {
+        if aclchk_seams::pg_attribute_aclcheck::call(rel.rd_id, attnum, userid, select)?
+            != ACLCHECK_OK
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn ri_initial_check_allowed(
+    pk_rel: &Relation<'_>,
+    fk_rel: &Relation<'_>,
+    riinfo: &RiConstraintInfo,
+) -> PgResult<bool> {
+    let userid = miscinit::GetUserId();
+    if !ri_initial_check_select_ok(pk_rel, &riinfo.pk_attnums[..riinfo.nkeys], userid)? {
         return Ok(false);
     }
-    if aclchk_seams::pg_class_aclcheck_ext::call(fk_rel.rd_id, userid, select)?.0 != ACLCHECK_OK {
+    if !ri_initial_check_select_ok(fk_rel, &riinfo.fk_attnums[..riinfo.nkeys], userid)? {
         return Ok(false);
     }
     if aclchk_seams::has_bypassrls_privilege::call(userid)? {
@@ -1029,7 +1056,7 @@ pub fn RI_Initial_Check<'mcx>(
 ) -> PgResult<bool> {
     let riinfo = ri_FetchConstraintInfo(trigger, fk_rel, false)?;
 
-    if !ri_initial_check_allowed(pk_rel, fk_rel)? {
+    if !ri_initial_check_allowed(pk_rel, fk_rel, &riinfo)? {
         return Ok(false);
     }
 
@@ -1341,13 +1368,21 @@ fn RI_FKey_fk_upd_check_required<'mcx>(
     }
     // C: if the old row was inserted by our own transaction, fire anyway
     // (the UPDATE invalidates the INSERT's pending check).
-    if xact_seams::transaction_id_is_current_transaction_id::call(old_tup.t_data().xmin()) {
+    if xact_seams::transaction_id_is_current_transaction_id::call(old_tup.t_data().xmin_raw()) {
         return Ok(true);
     }
     if ri_KeysEqual(fk_rel, old_tup, new_tup, &riinfo, false)? {
         return Ok(false);
     }
     Ok(true)
+}
+
+fn RI_FKey_stmt_check_required<'mcx>(
+    trigger: &Trigger<'mcx>,
+    rel: &Relation<'mcx>,
+    rel_is_pk: bool,
+) -> PgResult<()> {
+    ri_FetchConstraintInfo(trigger, rel, rel_is_pk).map(|_| ())
 }
 
 fn ri_FetchConstraintInfo<'mcx>(
@@ -1822,7 +1857,7 @@ fn ri_ReportViolation<'mcx>(
     let has_perm = if partgone {
         true
     } else {
-        (|| -> PgResult<bool> {
+        let probe = (|| -> PgResult<bool> {
             if rls_seams::check_enable_rls::call(rel.rd_id, types_core::InvalidOid, true)?
                 == rls_seams::CheckEnableRls::RlsEnabled
             {
@@ -1848,8 +1883,11 @@ fn ri_ReportViolation<'mcx>(
                 }
             }
             Ok(true)
-        })()
-        .unwrap_or(false)
+        })();
+        match probe {
+            Ok(b) => b,
+            Err(e) => return e,
+        }
     };
     let mut key_names = String::new();
     let mut key_values = String::new();
@@ -1868,7 +1906,10 @@ fn ri_ReportViolation<'mcx>(
             let val = if isnull {
                 "null".to_string()
             } else {
-                datum_output_text(mcx, att.atttypid, d).unwrap_or_else(|_| "???".to_string())
+                match datum_output_text(mcx, att.atttypid, d) {
+                    Ok(v) => v,
+                    Err(e) => return e,
+                }
             };
             if idx > 0 {
                 key_names.push_str(", ");
@@ -2113,25 +2154,28 @@ fn ri_KeysEqual(
             if castfunc != InvalidOid {
                 let cast = |v: Datum| -> PgResult<Datum> {
                     let mut finfo = fmgr_seams::fmgr_info::call(castfunc)?;
-                    let mut fcinfo = types_fmgr::LocalFcinfo::<3>::fresh(InvalidOid);
-                    // SAFETY: scratch outlives this call.
-                    unsafe { fcinfo.set_result_mcx(scratch.mcx()) };
-                    fcinfo.set_arg(0, v);
-                    fcinfo.set_arg(1, Datum::from_i32(-1));
-                    fcinfo.set_arg(2, Datum::from_bool(false));
-                    finfo.invoke(&mut fcinfo)
+                    types_fmgr::function_call3_coll_in(
+                        &mut finfo,
+                        InvalidOid,
+                        scratch.mcx(),
+                        v,
+                        Datum::from_i32(-1),
+                        Datum::from_bool(false),
+                    )
                 };
                 newvalue = cast(newvalue)?;
                 oldvalue = cast(oldvalue)?;
             }
             let mut finfo = fmgr_seams::fmgr_info::call(opcode)?;
-            let mut fcinfo = types_fmgr::LocalFcinfo::<2>::fresh(att.attcollation);
             // range/multirange operators detoast through the result mcx.
-            // SAFETY: scratch outlives this call.
-            unsafe { fcinfo.set_result_mcx(scratch.mcx()) };
-            fcinfo.set_arg(0, newvalue);
-            fcinfo.set_arg(1, oldvalue);
-            if !finfo.invoke(&mut fcinfo)?.as_bool() {
+            let eq = types_fmgr::function_call2_coll_in(
+                &mut finfo,
+                att.attcollation,
+                scratch.mcx(),
+                newvalue,
+                oldvalue,
+            )?;
+            if !eq.as_bool() {
                 return Ok(false);
             }
         }
@@ -2165,7 +2209,7 @@ fn ri_GenerateQual(
     write!(
         buf,
         " OPERATOR({}.{}) {rightop}",
-        quote_one_name(shape.3.as_str()),
+        format_type::quote_identifier(shape.3.as_str()),
         shape.2.as_str()
     )
     .expect("PgString write");
@@ -2181,16 +2225,21 @@ fn add_cast_to(buf: &mut PgString<'_>, typid: Oid) -> PgResult<()> {
     let (typname, typnamespace) = syscache_seams::pg_type_name_namespace::call(typid)?
         .ok_or_else(|| cache_lookup_failed("type", typid))?;
     let scratch = mcx::MemoryContext::new("ri-cast-nsp");
-    // C's add_cast_to uses get_namespace_name_or_temp and quote_identifier,
-    // which would dereference a NULL name; pgrust raises the standard
-    // catchable "cache lookup failed for namespace %u" (ruleutils.c:13559)
-    // rather than aborting the backend.
-    let nsp = lsyscache::get_namespace_name(scratch.mcx(), typnamespace)?
+    // ruleutils.c:13523 get_namespace_name_or_temp (a temp-schema type is
+    // spelled ::pg_temp.typname) + quote_identifier, which would dereference
+    // a NULL name; pgrust raises the standard catchable "cache lookup failed
+    // for namespace %u" (ruleutils.c:13559) rather than aborting the backend.
+    let nsp = lsyscache::get_namespace_name_or_temp(scratch.mcx(), typnamespace)?
         .ok_or_else(|| cache_lookup_failed("namespace", typnamespace))?;
     let tn = String::from_utf8_lossy(typname.name_str()).into_owned();
     use core::fmt::Write;
-    write!(buf, "::{}.{}", quote_one_name(nsp.as_str()), quote_one_name(&tn))
-        .expect("PgString write");
+    write!(
+        buf,
+        "::{}.{}",
+        format_type::quote_identifier(nsp.as_str()),
+        format_type::quote_identifier(&tn)
+    )
+    .expect("PgString write");
     Ok(())
 }
 
@@ -2238,7 +2287,8 @@ fn ri_GenerateQualCollation(
 }
 
 fn quote_one_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len() + 2);
+    let mut out = String::new();
+    let _ = out.try_reserve(name.len() + 2);
     out.push('"');
     for c in name.chars() {
         if c == '"' {
@@ -2283,7 +2333,7 @@ fn datum_image_eq(
     if typbyval {
         // Compare at typlen width: a formed-then-deformed datum may differ
         // from the original in the upper bits (C 49315de).
-        let (x, y) = (a.as_usize(), b.as_usize());
+        let (x, y) = (a.as_u64(), b.as_u64());
         return Ok(match typlen {
             1 => x as u8 == y as u8,
             2 => x as u16 == y as u16,
@@ -2401,6 +2451,14 @@ fn conname_str(riinfo: &RiConstraintInfo) -> &str {
 // table_tuple_satisfies_snapshot(SnapshotSelf) over a fresh TID fetch.
 fn tuple_satisfies_self(rel: &Relation<'_>, tup: &HeapTupleData<'_>) -> PgResult<bool> {
     let scratch = MemoryContext::new("ri-snapshot-self");
+    // TRIGGERS: a pgrcolumnar row (a foreign key from a pgrc table) is fetched by its position through the table
+    // AM: live under SnapshotSelf unless a tombstone SnapshotSelf sees (a later command's delete or update) hides it.
+    if tableam_vocab::is_pgrcolumnar_am_oid(rel.rd_rel.relam) {
+        let mcx = scratch.mcx();
+        let snap = Some(std::rc::Rc::new(types_snapshot::SnapshotData::sentinel(mcx, types_snapshot::SNAPSHOT_SELF)));
+        let mut slot = tableam::table_slot_create(mcx, rel)?;
+        return tableam::table_tuple_fetch_row_version(mcx, rel, &tup.t_self, &snap, &mut slot);
+    }
     let snap = types_snapshot::SnapshotData::sentinel(scratch.mcx(), types_snapshot::SNAPSHOT_SELF);
     let mut res = heapam::heap_fetch(rel, &snap, tup.t_self, false)?;
     let found = res.found;

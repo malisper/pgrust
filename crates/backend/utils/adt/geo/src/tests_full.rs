@@ -343,7 +343,8 @@ fn path_poly_out_over_ceiling_raise_stringinfo_error() {
     expect_ceiling(io::poly_out(&pr, &mut out));
 
     // path: payload = [npts i32][closed i32][pad to PATH_HEADER_SIZE-4][points]
-    let mut img = Vec::with_capacity(::types_core::geo::PATH_HEADER_SIZE - 4 + pts_bytes.len());
+    let mut img = Vec::new();
+    let _ = img.try_reserve(::types_core::geo::PATH_HEADER_SIZE - 4 + pts_bytes.len());
     img.extend_from_slice(&(npts as i32).to_ne_bytes());
     img.extend_from_slice(&1i32.to_ne_bytes());
     img.resize(::types_core::geo::PATH_HEADER_SIZE - 4, 0);
@@ -371,4 +372,37 @@ fn point_count_overflow_is_soft_and_full_size_is_admitted_first() {
     let mut esc = ::types_error::SoftErrorContext::new(true);
     let err = io::poly_in(ctx.mcx(), &s, Some(&mut esc)).unwrap_err();
     assert_eq!(err.message(), "invalid memory alloc request size 1073741832");
+}
+
+// geo_ops.c hands the raw cstring to pair_decode / float8in_internal, whose
+// 22P02 echoes the original bytes even when they are not UTF-8.
+#[test]
+fn geo_in_non_utf8_reports_raw_bytes() {
+    let ctx = MemoryContext::new("t");
+    let err = io::point_in(b"\xff", None).unwrap_err();
+    assert_eq!(err.sqlstate(), ERRCODE_INVALID_TEXT_REPRESENTATION);
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid input syntax for type point: \"\xff\""[..])
+    );
+    let err = io::point_in(b"(1,\xff)", None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid input syntax for type point: \"(1,\xff)\""[..])
+    );
+    let err = io::path_in(ctx.mcx(), b"\xff", None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid input syntax for type path: \"\xff\""[..])
+    );
+    let err = io::poly_in(ctx.mcx(), b"\xff", None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid input syntax for type polygon: \"\xff\""[..])
+    );
+    let err = io::line_in(b"{1,2,\xff}", None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid input syntax for type line: \"{1,2,\xff}\""[..])
+    );
 }

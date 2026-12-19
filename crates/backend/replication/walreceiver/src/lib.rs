@@ -6,7 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use elog::{elog, ereport};
+use elog::{elog, ereport, PCT_M};
 use init_small::globals as g;
 use types_core::{
     pgsocket, InvalidXLogRecPtr, TimeLineID, TimestampTz, TransactionId, XLogRecPtr, XLogSegNo,
@@ -24,6 +24,7 @@ use types_storage::waiteventset::{
 use walreceiverfuncs::{with_walrcv, WalRcvState, NAMEDATALEN};
 
 pub mod client;
+mod pgrc_files;
 use client::PgConn;
 
 const WAIT_EVENT_WAL_RECEIVER_MAIN: u32 = 0x0500_0000 | 14;
@@ -112,8 +113,14 @@ fn hot_standby_feedback() -> bool {
     guc_tables::vars::hot_standby_feedback.read()
 }
 
+// No PG_exception_stack in WalReceiverMain (walreceiver.c): errstart
+// promotes every ERROR to FATAL (elog.c:375-380).
+fn fatal_exit_report(e: &PgError) {
+    elog::emit_unhandled_error_report(e);
+}
+
 fn fatal_exit(e: &PgError) -> ! {
-    elog::emit_error_report_for(e);
+    fatal_exit_report(e);
     ipc::proc_exit(1, g::MyProcPid())
 }
 
@@ -232,8 +239,10 @@ fn wal_receiver_main_inner() -> PgResult<()> {
     let tmp_conninfo = with_conn(|c| c.display_conninfo());
     let (sender_host, sender_port) = with_conn(|c| c.senderinfo());
     with_walrcv(|d| {
-        d.conninfo = tmp_conninfo;
-        d.sender_host = sender_host;
+        // walreceiver.c:293/297: strlcpy into conninfo[MAXCONNINFO] and
+        // sender_host[NI_MAXHOST].
+        d.conninfo = walreceiverfuncs::strlcpy_trunc(&tmp_conninfo, walreceiverfuncs::MAXCONNINFO);
+        d.sender_host = walreceiverfuncs::strlcpy_trunc(&sender_host, walreceiverfuncs::NI_MAXHOST);
         d.sender_port = sender_port;
         d.ready_to_display = true;
     });
@@ -493,7 +502,7 @@ fn wal_receiver_main_inner() -> PgResult<()> {
                 return ereport(PANIC)
                     .with_saved_errno(en)
                     .errcode_for_file_access()
-                    .errmsg(format!("could not close WAL segment {xlogfname}: %m"))
+                    .errmsg(format!("could not close WAL segment {xlogfname}: {PCT_M}"))
                     .finish(loc(621, "WalReceiverMain"));
             }
 
@@ -579,17 +588,12 @@ fn WalRcvWaitForStartPosition(
     Ok(())
 }
 
-// ArchiveRecoveryRequested (xlogrecovery.c global): existsTimeLineHistory
-// (timeline.c:232-247) restores the history file from the archive when set.
-fn archive_recovery_requested() -> bool {
-    xlogrecovery_seams::archive_recovery_requested::is_installed()
-        && xlogrecovery_seams::archive_recovery_requested::call()
-}
-
 fn WalRcvFetchTimeLineHistoryFiles(first: TimeLineID, last: TimeLineID) -> PgResult<()> {
     for tli in first..=last {
         // There is no history file for timeline 1.
-        if tli != 1 && !timeline::existsTimeLineHistory(tli, archive_recovery_requested())? {
+        // ArchiveRecoveryRequested is startup-process state: always false in
+        // C's walreceiver process.
+        if tli != 1 && !timeline::existsTimeLineHistory(tli, false)? {
             let _ = ereport(LOG)
                 .errmsg(format!(
                     "fetching timeline history file for timeline {tli} from primary server"
@@ -699,6 +703,14 @@ fn XLogWalRcvProcessMsg(msg_type: u8, buf: &[u8], tli: TimeLineID) -> PgResult<(
             }
             Ok(())
         }
+        // Before a new file, flush the WAL received so far (every file it references has landed), so replay runs
+        // while the file lands: the loop above flushes only when the socket drains, which a run of files keeps it from doing.
+        b'F' => {
+            if pgrc_files::starts_file(buf) {
+                XLogWalRcvFlush(false, tli)?;
+            }
+            pgrc_files::on_file_chunk(buf)
+        }
         other => ereport(ERROR)
             .errcode(ERRCODE_PROTOCOL_VIOLATION)
             .errmsg_internal(format!("invalid replication message type {}", other as i32))
@@ -783,7 +795,7 @@ fn XLogWalRcvWrite(buf: &[u8], recptr_in: XLogRecPtr, tli: TimeLineID) -> PgResu
                 .with_saved_errno(save_errno)
                 .errcode_for_file_access()
                 .errmsg(format!(
-                    "could not write to WAL segment {xlogfname} at offset {startoff}, length {segbytes}: %m"
+                    "could not write to WAL segment {xlogfname} at offset {startoff}, length {segbytes}: {PCT_M}"
                 ))
                 .finish(loc(950, "XLogWalRcvWrite"));
         }
@@ -870,7 +882,7 @@ fn XLogWalRcvClose(recptr: XLogRecPtr, tli: TimeLineID) -> PgResult<()> {
         return ereport(PANIC)
             .with_saved_errno(en)
             .errcode_for_file_access()
-            .errmsg(format!("could not close WAL segment {xlogfname}: %m"))
+            .errmsg(format!("could not close WAL segment {xlogfname}: {PCT_M}"))
             .finish(loc(1063, "XLogWalRcvClose"));
     }
 
@@ -1191,22 +1203,21 @@ mod tests {
         (sqlstate, message)
     }
 
-    // WalRcvFetchTimeLineHistoryFiles (walreceiver.c:809) asks
-    // existsTimeLineHistory, which under ArchiveRecoveryRequested restores
-    // the history file from the archive (timeline.c:232-247) — the file is
-    // then present and nothing is fetched from the primary (audit-18.6 b064
-    // row 3395df78). Without the archive consult the fetch goes to the
-    // (unestablished) primary connection.
+    // walreceiver.c:809: a missing history file is fetched from the primary.
     #[test]
-    fn fetch_timeline_history_consults_the_archive_under_archive_recovery() {
+    fn fetch_timeline_history_never_consults_the_archive() {
         setup();
         let before = RESTORE_CALLS.load(Ordering::SeqCst);
-        let r = catch_unwind(AssertUnwindSafe(|| WalRcvFetchTimeLineHistoryFiles(2, 2)));
+        let (r, captured) = with_captured(|| {
+            catch_unwind(AssertUnwindSafe(|| WalRcvFetchTimeLineHistoryFiles(2, 2)))
+        });
+        assert!(r.is_err(), "the fetch must go to the primary connection: {r:?}");
+        assert_eq!(RESTORE_CALLS.load(Ordering::SeqCst), before, "RestoreArchivedFile consulted");
         assert!(
-            matches!(r, Ok(Ok(()))),
-            "history file must come from the archive, not the primary: {r:?}"
+            captured.iter().any(|(_, _, m)| m
+                == "fetching timeline history file for timeline 2 from primary server"),
+            "{captured:?}"
         );
-        assert!(RESTORE_CALLS.load(Ordering::SeqCst) > before, "RestoreArchivedFile not consulted");
     }
 
     // WalRcvDie (walreceiver.c:858) runs in a thread, not a dying process:
@@ -1214,15 +1225,43 @@ mod tests {
     #[test]
     fn die_closes_the_open_wal_segment() {
         setup();
-        // SAFETY: a descriptor this test owns.
-        let fd = unsafe { libc::open(b"/dev/null\0".as_ptr().cast(), libc::O_RDWR) };
-        assert!(fd >= 0);
-        arm_segment(fd, 0);
+        // The segment is the write end of a pipe: EOF on the read end proves
+        // it was closed, which a reused descriptor number cannot fake.
+        let mut ends = [-1i32; 2];
+        // SAFETY: pipe fills the two-element array.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let [rd, wr] = ends;
+        // SAFETY: rd is a descriptor this test owns.
+        unsafe { libc::fcntl(rd, libc::F_SETFL, libc::O_NONBLOCK) };
+        arm_segment(wr, 0);
         close_recv_file();
         assert_eq!(with_state(|s| s.recvFile), -1);
         close_recv_file();
-        // SAFETY: probing a descriptor number; EBADF is the expected outcome.
-        assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, -1, "WAL segment still open after WalRcvDie");
+        let mut b = 0u8;
+        // SAFETY: one-byte read into a local.
+        let n = unsafe { libc::read(rd, (&raw mut b).cast(), 1) };
+        // SAFETY: rd is still ours.
+        unsafe { libc::close(rd) };
+        assert_eq!(n, 0, "WAL segment still open after WalRcvDie");
+    }
+
+    // walreceiver.c: the process has no sigsetjmp handler, so an escaping
+    // ereport(ERROR) -- 'terminating walreceiver due to timeout' and the
+    // rest -- is logged as FATAL, and a rendered conninfo longer than
+    // MAXCONNINFO is cut like strlcpy did (walreceiver.c:293).
+    #[test]
+    fn escaping_error_is_reported_fatal_and_conninfo_is_bounded() {
+        setup();
+        let e = PgError::error("terminating walreceiver due to timeout");
+        let (_, captured) = with_captured(|| fatal_exit_report(&e));
+        let (level, _, message) = captured.last().cloned().expect("report emitted");
+        assert_eq!(level, types_error::FATAL);
+        assert_eq!(message, "terminating walreceiver due to timeout");
+        let long = "x".repeat(walreceiverfuncs::MAXCONNINFO + 5);
+        assert_eq!(
+            walreceiverfuncs::strlcpy_trunc(&long, walreceiverfuncs::MAXCONNINFO).len(),
+            walreceiverfuncs::MAXCONNINFO - 1
+        );
     }
 
     fn arm_segment(recv_file: i32, segno: XLogSegNo) {

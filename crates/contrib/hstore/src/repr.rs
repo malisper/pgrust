@@ -15,7 +15,7 @@ pub const HS_COUNT_MASK: u32 = 0x0FFF_FFFF;
 pub const HSTORE_MAX_KEY_LEN: usize = 0x3FFF_FFFF;
 pub const HSTORE_MAX_VALUE_LEN: usize = 0x3FFF_FFFF;
 
-const HSHRDSIZE: usize = 8;
+pub(crate) const HSHRDSIZE: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct Pair {
@@ -74,6 +74,13 @@ pub fn unique_pairs(pairs: Vec<Pair>) -> Vec<Pair> {
         }
     }
     out
+}
+
+// C sizes hstorePairs' and hstore_subscript_assign's palloc through an
+// int32 (hstore_io.c:458 len, hstore_subs.c:204 vsize): a CALCDATASIZE past
+// INT_MAX wraps negative, and palloc reports that (Size) value.
+pub(crate) fn c_int32_alloc_size(n: usize) -> usize {
+    n as i32 as isize as usize
 }
 
 // hstorePairs: serialize sorted+unique pairs into a header-ful image.

@@ -9,6 +9,7 @@ name = "statistics"
 path = "src/lib.rs"
 
 [dependencies]
+fp_contract = { path = "../../../_support/fp_contract" }
 mcx = { path = "../../../_support/mcx" }
 datum = { path = "../../../_support/types/datum" }
 types_core = { path = "../../../_support/types/types_core" }
@@ -38,6 +39,7 @@ execexpr = { path = "../../executor/execexpr" }
 exectuples = { path = "../../executor/exectuples" }
 funcapi = { path = "../../utils/fmgr/funcapi" }
 varlena = { path = "../../utils/adt/varlena" }
+adt_scalar = { path = "../../utils/adt/scalar" }
 arrayfuncs = { path = "../../utils/adt/arrayfuncs" }
 backend_progress = { path = "../../utils/activity/backend_progress" }
 init_small = { path = "../../utils/init/init_small" }

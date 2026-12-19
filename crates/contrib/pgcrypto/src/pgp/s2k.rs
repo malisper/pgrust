@@ -1,5 +1,7 @@
 
 use super::consts::*;
+use super::context::PgpContext;
+use super::pull::{getbyte, read_fixed, Dcx, PRes, Pull, SliceReader};
 
 #[derive(Clone)]
 pub struct S2k {
@@ -43,12 +45,19 @@ impl S2k {
         Ok(s)
     }
 
-    pub fn read(src: &[u8]) -> Result<(S2k, usize), &'static str> {
-        if src.len() < 2 {
-            return Err(CORRUPT_DATA);
-        }
-        let mode = src[0] as i32;
-        let digest_algo = src[1] as i32;
+    /// pgp-s2k.c:253 pgp_s2k_read over a byte slice; also returns the
+    /// bytes consumed.
+    pub fn read(src: &[u8], ctx: &mut PgpContext) -> Result<(S2k, usize), String> {
+        let mut cx = Dcx::new(ctx);
+        let mut rdr = SliceReader::new(src);
+        let s = S2k::read_pull(&mut rdr, &mut cx)?;
+        Ok((s, rdr.pos()))
+    }
+
+    /// pgp-s2k.c:253 pgp_s2k_read.
+    pub fn read_pull(src: &mut dyn Pull, cx: &mut Dcx) -> PRes<S2k> {
+        let mode = getbyte(src, cx)? as i32;
+        let digest_algo = getbyte(src, cx)? as i32;
         let mut s = S2k {
             mode,
             digest_algo,
@@ -57,26 +66,16 @@ impl S2k {
             key: Vec::new(),
             key_len: 0,
         };
-        let consumed = match mode {
-            PGP_S2K_SIMPLE => 2,
-            PGP_S2K_SALTED => {
-                if src.len() < 10 {
-                    return Err(CORRUPT_DATA);
-                }
-                s.salt.copy_from_slice(&src[2..10]);
-                10
-            }
+        match mode {
+            PGP_S2K_SIMPLE => {}
+            PGP_S2K_SALTED => s.salt.copy_from_slice(&read_fixed(src, cx, PGP_S2K_SALT)?),
             PGP_S2K_ISALTED => {
-                if src.len() < 11 {
-                    return Err(CORRUPT_DATA);
-                }
-                s.salt.copy_from_slice(&src[2..10]);
-                s.iter = src[10];
-                11
+                s.salt.copy_from_slice(&read_fixed(src, cx, PGP_S2K_SALT)?);
+                s.iter = getbyte(src, cx)?;
             }
-            _ => return Err(BAD_S2K_MODE),
-        };
-        Ok((s, consumed))
+            _ => return Err(BAD_S2K_MODE.to_string()),
+        }
+        Ok(s)
     }
 
     pub fn process(&mut self, cipher: i32, key: &[u8]) -> Result<(), &'static str> {
@@ -85,7 +84,7 @@ impl S2k {
             return Err(UNSUPPORTED_CIPHER);
         }
         self.key_len = target;
-        let mut md = super::consts::Digest::new(self.digest_algo).ok_or(UNSUPPORTED_HASH)?;
+        let mut md = super::consts::Digest::load(self.digest_algo)?;
         let md_rlen = md.result_size();
         let mut out = vec![0u8; target];
         let mut filled = 0usize;

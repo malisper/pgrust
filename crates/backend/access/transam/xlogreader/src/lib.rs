@@ -391,7 +391,11 @@ struct ErrSink<'a, 'mcx> {
     deferred: &'a mut bool,
 }
 
-impl ErrSink<'_, '_> {
+trait InvalidSink {
+    fn report(&mut self, args: fmt::Arguments<'_>);
+}
+
+impl InvalidSink for ErrSink<'_, '_> {
     #[cold]
     fn report(&mut self, args: fmt::Arguments<'_>) {
         self.buf.clear();
@@ -410,6 +414,16 @@ impl fmt::Write for CapWriter<'_, '_> {
         let room = MAX_ERRORMSG_LEN.saturating_sub(self.buf.len());
         let take = s.len().min(room);
         vec_append_bytes(self.buf, &s.as_bytes()[..take]).map_err(|_| fmt::Error)
+    }
+}
+
+struct StringSink(String);
+
+impl InvalidSink for StringSink {
+    #[cold]
+    fn report(&mut self, args: fmt::Arguments<'_>) {
+        self.0.clear();
+        let _ = fmt::Write::write_fmt(&mut self.0, args);
     }
 }
 
@@ -451,8 +465,6 @@ pub struct XLogReaderState<'mcx> {
     pub missingContrecPtr: XLogRecPtr,
     pub overwrittenRecPtr: XLogRecPtr,
     currRecPtr: XLogRecPtr,
-    latestPagePtr: XLogRecPtr,
-    latestPageTLI: TimeLineID,
     pub DecodeRecPtr: XLogRecPtr,
     pub NextRecPtr: XLogRecPtr,
     errormsg_buf: PgVec<'mcx, u8>,
@@ -516,8 +528,6 @@ impl<'mcx> XLogReaderState<'mcx> {
             missingContrecPtr: InvalidXLogRecPtr,
             overwrittenRecPtr: InvalidXLogRecPtr,
             currRecPtr: InvalidXLogRecPtr,
-            latestPagePtr: InvalidXLogRecPtr,
-            latestPageTLI: 0,
             DecodeRecPtr: InvalidXLogRecPtr,
             NextRecPtr: InvalidXLogRecPtr,
             errormsg_buf: vec_with_capacity_in(mcx, MAX_ERRORMSG_LEN)?,
@@ -745,7 +755,7 @@ impl<'mcx> XLogReaderState<'mcx> {
             if self.decode_buffer_size == 0 {
                 self.decode_buffer_size = DEFAULT_DECODE_BUFFER_SIZE;
             }
-            self.decode_buffer.resize(self.decode_buffer_size, 0);
+            ::mcx::pgvec_resize(&mut self.decode_buffer, self.decode_buffer_size, 0).ok()?;
             self.decode_buffer_head = 0;
             self.decode_buffer_tail = 0;
         }
@@ -1361,9 +1371,7 @@ impl<'mcx> XLogReaderState<'mcx> {
             ref read_buf,
             ref mut errormsg_buf,
             ref mut errormsg_deferred,
-            ref mut latestPagePtr,
-            ref mut latestPageTLI,
-            ref v,
+            ref mut v,
             system_identifier,
             ..
         } = *self;
@@ -1375,8 +1383,8 @@ impl<'mcx> XLogReaderState<'mcx> {
             v.seg.ws_tli,
             v.segcxt.ws_segsize,
             system_identifier,
-            latestPagePtr,
-            latestPageTLI,
+            &mut v.latestPagePtr,
+            &mut v.latestPageTLI,
             &mut err,
             recptr,
             read_buf,
@@ -1387,9 +1395,7 @@ impl<'mcx> XLogReaderState<'mcx> {
         let XLogReaderState {
             ref mut errormsg_buf,
             ref mut errormsg_deferred,
-            ref mut latestPagePtr,
-            ref mut latestPageTLI,
-            ref v,
+            ref mut v,
             system_identifier,
             ..
         } = *self;
@@ -1401,8 +1407,8 @@ impl<'mcx> XLogReaderState<'mcx> {
             v.seg.ws_tli,
             v.segcxt.ws_segsize,
             system_identifier,
-            latestPagePtr,
-            latestPageTLI,
+            &mut v.latestPagePtr,
+            &mut v.latestPageTLI,
             &mut err,
             recptr,
             phdr,
@@ -1645,7 +1651,7 @@ impl<'mcx> XLogReaderState<'mcx> {
 
     /// (latestPagePtr, latestPageTLI): the last page-header-validated page.
     pub fn latest_page(&self) -> (XLogRecPtr, TimeLineID) {
-        (self.latestPagePtr, self.latestPageTLI)
+        (self.v.latestPagePtr, self.v.latestPageTLI)
     }
 
     fn marshal_view_record(&mut self) {
@@ -1702,13 +1708,35 @@ impl<'mcx> XLogReaderState<'mcx> {
 }
 
 #[allow(clippy::too_many_arguments)]
+// XLogReaderValidatePageHeader over the view alone (xlogrecovery.c:3517 page-read callback).
+pub fn validate_view_page_header(
+    v: &mut ReaderView,
+    system_identifier: u64,
+    recptr: XLogRecPtr,
+    phdr: &[u8],
+) -> Option<String> {
+    let mut sink = StringSink(String::new());
+    let (ws_tli, ws_segsize) = (v.seg.ws_tli, v.segcxt.ws_segsize);
+    let ok = validate_page_header(
+        ws_tli,
+        ws_segsize,
+        system_identifier,
+        &mut v.latestPagePtr,
+        &mut v.latestPageTLI,
+        &mut sink,
+        recptr,
+        phdr,
+    );
+    (!ok).then_some(sink.0)
+}
+
 fn validate_page_header(
     ws_tli: TimeLineID,
     ws_segsize: i32,
     system_identifier: u64,
     latest_page_ptr: &mut XLogRecPtr,
     latest_page_tli: &mut TimeLineID,
-    err: &mut ErrSink<'_, '_>,
+    err: &mut impl InvalidSink,
     recptr: XLogRecPtr,
     phdr: &[u8],
 ) -> bool {
@@ -2195,6 +2223,7 @@ fn decode_record<'mcx>(
 enum RestoreErr {
     InvalidBlock,
     InvalidState,
+    #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
     NotSupportedByBuild(&'static str),
     UnknownMethod,
     DecompressFailure,
@@ -2243,6 +2272,7 @@ fn restore_image_core(
         return Err(RestoreErr::InvalidState);
     }
     let mut tmp = [core::mem::MaybeUninit::<u8>::uninit(); BLCKSZ];
+    let mut decoded: [u8; BLCKSZ];
     let src: &[u8] = if BKPIMAGE_COMPRESSED(bimg_info) {
         if bimg_info & BKPIMAGE_COMPRESS_PGLZ != 0 {
             match pglz::pglz_decompress(image, &mut tmp[..BLCKSZ - hole_length], true) {
@@ -2251,11 +2281,17 @@ fn restore_image_core(
                 None => return Err(RestoreErr::DecompressFailure),
             }
         } else if bimg_info & BKPIMAGE_COMPRESS_LZ4 != 0 {
-            // USE_LZ4 not defined in this build (the C #else branch).
-            return Err(RestoreErr::NotSupportedByBuild("LZ4"));
+            decoded = [0u8; BLCKSZ];
+            let out = &mut decoded[..BLCKSZ - hole_length];
+            match lz4_flex::block::decompress_into(image, out) {
+                Ok(n) if n > 0 => out,
+                _ => return Err(RestoreErr::DecompressFailure),
+            }
         } else if bimg_info & BKPIMAGE_COMPRESS_ZSTD != 0 {
-            // USE_ZSTD not defined in this build (the C #else branch).
-            return Err(RestoreErr::NotSupportedByBuild("zstd"));
+            decoded = [0u8; BLCKSZ];
+            let out = &mut decoded[..BLCKSZ - hole_length];
+            zstd_decompress(image, out)?;
+            out
         } else {
             return Err(RestoreErr::UnknownMethod);
         }
@@ -2272,6 +2308,18 @@ fn restore_image_core(
             .copy_from_slice(&src[hole_offset..BLCKSZ - hole_length]);
     }
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn zstd_decompress(image: &[u8], out: &mut [u8]) -> Result<(), RestoreErr> {
+    zstd::zstd_safe::decompress(out, image)
+        .map(|_| ())
+        .map_err(|_| RestoreErr::DecompressFailure)
+}
+
+#[cfg(target_family = "wasm")]
+fn zstd_decompress(_image: &[u8], _out: &mut [u8]) -> Result<(), RestoreErr> {
+    Err(RestoreErr::NotSupportedByBuild("zstd"))
 }
 
 #[cfg(target_os = "macos")]
@@ -2426,7 +2474,7 @@ fn restore_block_image_seam(
             block_id,
         )));
     };
-    if (block_id as i8) > rec.max_block_id || !rec.blocks[block_id as usize].in_use {
+    if i32::from(block_id) > i32::from(rec.max_block_id) || !rec.blocks[block_id as usize].in_use {
         return Ok(Err(restore_err_msg(
             RestoreErr::InvalidBlock,
             record.ReadRecPtr,

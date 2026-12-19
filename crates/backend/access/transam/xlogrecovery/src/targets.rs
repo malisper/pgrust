@@ -147,12 +147,22 @@ pub fn recovery_target_tli_requested() -> TimeLineID {
 pub fn recovery_target_inclusive() -> bool {
     guc_tables::vars::recoveryTargetInclusive.read()
 }
-pub fn recovery_target_action() -> i32 {
-    guc_tables::vars::recoveryTargetAction.read()
+// C's validateRecoveryParameters rewrites the startup process's own copy of
+// recoveryTargetAction; the GUC slot here is process-wide and republished by
+// every child's GUC init, so the startup thread keeps its override locally.
+thread_local! {
+    static RECOVERY_TARGET_ACTION_OVERRIDE: Cell<Option<i32>> = const { Cell::new(None) };
 }
 
-pub(crate) fn set_recovery_target_action_shutdown() {
-    guc_tables::vars::recoveryTargetAction.write(RECOVERY_TARGET_ACTION_SHUTDOWN);
+pub fn recovery_target_action() -> i32 {
+    RECOVERY_TARGET_ACTION_OVERRIDE
+        .with(Cell::get)
+        .unwrap_or_else(|| guc_tables::vars::recoveryTargetAction.read())
+}
+
+pub(crate) fn set_recovery_target_action_shutdown(shutdown: bool) {
+    RECOVERY_TARGET_ACTION_OVERRIDE
+        .with(|c| c.set(shutdown.then_some(RECOVERY_TARGET_ACTION_SHUTDOWN)));
 }
 
 pub fn recovery_wakeup_latch() -> LatchHandle {
@@ -160,6 +170,13 @@ pub fn recovery_wakeup_latch() -> LatchHandle {
     let h = LatchHandle::recovery_wakeup();
     INITED.get_or_init(|| latch::InitSharedLatch(h));
     h
+}
+
+pub(crate) fn reset_shared_after_crash() {
+    RECOVERY_PAUSE_STATE.store(RECOVERY_NOT_PAUSED, Relaxed);
+    SHARED_HOT_STANDBY_ACTIVE.store(false, Relaxed);
+    RECOVERY_LAST_XTIME.store(0, Relaxed);
+    CURRENT_CHUNK_START_TIME.store(0, Relaxed);
 }
 
 pub fn WakeupRecovery() {
@@ -500,6 +517,12 @@ pub(crate) fn recoveryStopsAfter(reader: &xlogreader::XLogReaderState<'_>) -> Pg
         }
     }
 
+    if target == RecoveryTargetType::Immediate && crate::reached_consistency() {
+        let _ = elog(LOG, "recovery stopping after reaching consistency".to_string());
+        clear_stop(true);
+        return Ok(true);
+    }
+
     Ok(false)
 }
 
@@ -672,11 +695,14 @@ pub fn RecoveryRequiresIntParameter(param_name: &str, curr_value: i32, min_value
 // from the assign hooks; because the postmaster (and single-user startup) has
 // no exception stack, elog.c promotes it to FATAL and the server exits. These
 // are PGC_POSTMASTER variables, so those are the only contexts that ever
-// assign them; our assign hooks return `()` and cannot propagate an error, so
-// raise the promoted FATAL directly (never a raw thread panic, which unwound
-// the postmaster's main thread with no log line and no SQLSTATE). An empty
-// assign never guards: per-thread snapshot replay is unordered across
-// variables, and an empty value only unsets its own kind.
+// assign them in C; our assign hooks return `()` and cannot propagate an
+// error, so raise the promoted FATAL directly (never a raw thread panic,
+// which unwound the postmaster's main thread with no log line and no
+// SQLSTATE). C guards before it looks at the value, so an explicit empty
+// setting after a competing target is FATAL too — but only where C's hooks
+// run: a backend thread replays the GUC snapshot in an unordered variable
+// walk (IsUnderPostmaster), where an empty replay must only unset its own
+// kind.
 fn guard_target(kind: RecoveryTargetType) {
     let cur = recovery_target();
     if cur != RecoveryTargetType::Unset && cur != kind {
@@ -692,6 +718,9 @@ fn guard_target(kind: RecoveryTargetType) {
 }
 
 fn unset_target(kind: RecoveryTargetType) {
+    if !init_small::globals::IsUnderPostmaster() {
+        guard_target(kind);
+    }
     if recovery_target() == kind {
         set_recovery_target(RecoveryTargetType::Unset);
     }

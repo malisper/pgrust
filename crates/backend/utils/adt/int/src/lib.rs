@@ -8,10 +8,9 @@ pub mod series;
 mod tests;
 
 use alloc::boxed::Box;
-use alloc::format;
 
 use ::mcx::{Mcx, PgVec};
-use ::numutils::{pg_itoa, pg_ltoa, pg_strtoint16_safe, pg_strtoint32_safe};
+use ::numutils::{pg_itoa, pg_ltoa, pg_strtoint16_safe_bytes, pg_strtoint32_safe_bytes};
 use ::types_core::{Oid, INT2OID};
 use ::types_error::{
     ereturn, PgError, PgResult, SoftErrorContext, ERRCODE_DATATYPE_MISMATCH,
@@ -82,9 +81,11 @@ fn integer_out_of_range() -> Box<PgError> {
 #[track_caller]
 #[cold]
 #[inline(never)]
-fn smallint_out_of_range() -> Box<PgError> {
+fn smallint_out_of_range(line: i32, routine: &'static str) -> Box<PgError> {
     Box::new(
-        PgError::error("smallint out of range").with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+        PgError::error("smallint out of range")
+            .with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE)
+            .with_location("int.c", line, routine),
     )
 }
 
@@ -121,8 +122,8 @@ fn invalid_preceding_following() -> Box<PgError> {
     )
 }
 
-pub fn int2in(num: &str, escontext: Option<&mut SoftErrorContext>) -> PgResult<i16> {
-    pg_strtoint16_safe(num, escontext)
+pub fn int2in(num: impl AsRef<[u8]>, escontext: Option<&mut SoftErrorContext>) -> PgResult<i16> {
+    pg_strtoint16_safe_bytes(num.as_ref(), escontext)
 }
 
 // Out cores encode into the caller's buffer (AGENTS rule 8: no intermediate
@@ -260,11 +261,11 @@ fn soft_or_hard<T>(escontext: Option<&mut SoftErrorContext>, err: PgError) -> Pg
 
 pub fn int2vectorin<'mcx>(
     mcx: Mcx<'mcx>,
-    input: &str,
+    input: impl AsRef<[u8]>,
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<Option<PgVec<'mcx, u8>>> {
     let mut ints: PgVec<'mcx, i16> = PgVec::new_in(mcx);
-    let mut rest = input.as_bytes();
+    let mut rest = input.as_ref();
     loop {
         // C isspace() in the C locale, not Rust is_ascii_whitespace(): the C
         // set includes VT (0x0b), which Rust's omits (int_diff divergence,
@@ -279,40 +280,27 @@ pub fn int2vectorin<'mcx>(
             break;
         }
 
-        let shown = || alloc::string::String::from_utf8_lossy(rest).into_owned();
         let (l, consumed) = strtol_base10(rest);
         if consumed == 0 {
             return soft_or_hard(
                 escontext.take(),
-                PgError::error(format!(
-                    "invalid input syntax for type {}: \"{}\"",
-                    "smallint",
-                    shown()
-                ))
-                .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                PgError::error_bytes("invalid input syntax for type smallint: \"", rest, "\"")
+                    .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION),
             );
         }
         if l < SHRT_MIN as i64 || l > SHRT_MAX as i64 {
             return soft_or_hard(
                 escontext.take(),
-                PgError::error(format!(
-                    "value \"{}\" is out of range for type {}",
-                    shown(),
-                    "smallint"
-                ))
-                .with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                PgError::error_bytes("value \"", rest, "\" is out of range for type smallint")
+                    .with_sqlstate(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
             );
         }
         if let Some(&c) = rest.get(consumed) {
             if c != b' ' {
                 return soft_or_hard(
                     escontext.take(),
-                    PgError::error(format!(
-                        "invalid input syntax for type {}: \"{}\"",
-                        "smallint",
-                        shown()
-                    ))
-                    .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                    PgError::error_bytes("invalid input syntax for type smallint: \"", rest, "\"")
+                        .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION),
                 );
             }
         }
@@ -362,8 +350,8 @@ pub fn int2vectorout<'mcx>(
     Ok(out)
 }
 
-pub fn int4in(num: &str, escontext: Option<&mut SoftErrorContext>) -> PgResult<i32> {
-    pg_strtoint32_safe(num, escontext)
+pub fn int4in(num: impl AsRef<[u8]>, escontext: Option<&mut SoftErrorContext>) -> PgResult<i32> {
+    pg_strtoint32_safe_bytes(num.as_ref(), escontext)
 }
 
 #[inline]
@@ -379,7 +367,7 @@ pub fn i2toi4(arg1: i16) -> i32 {
 #[inline]
 pub fn i4toi2(arg1: i32) -> PgResult<i16> {
     if arg1 < SHRT_MIN || arg1 > SHRT_MAX {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(384, "i4toi2"));
     }
     Ok(arg1 as i16)
 }
@@ -584,7 +572,7 @@ pub fn int4inc(arg: i32) -> PgResult<i32> {
 #[inline]
 pub fn int2um(arg: i16) -> PgResult<i16> {
     if arg == PG_INT16_MIN {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(922, "int2um"));
     }
     Ok(-arg)
 }
@@ -598,7 +586,7 @@ pub fn int2up(arg: i16) -> i16 {
 pub fn int2pl(arg1: i16, arg2: i16) -> PgResult<i16> {
     let mut result = 0;
     if pg_add_s16_overflow(arg1, arg2, &mut result) {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(944, "int2pl"));
     }
     Ok(result)
 }
@@ -607,7 +595,7 @@ pub fn int2pl(arg1: i16, arg2: i16) -> PgResult<i16> {
 pub fn int2mi(arg1: i16, arg2: i16) -> PgResult<i16> {
     let mut result = 0;
     if pg_sub_s16_overflow(arg1, arg2, &mut result) {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(958, "int2mi"));
     }
     Ok(result)
 }
@@ -616,7 +604,7 @@ pub fn int2mi(arg1: i16, arg2: i16) -> PgResult<i16> {
 pub fn int2mul(arg1: i16, arg2: i16) -> PgResult<i16> {
     let mut result = 0;
     if pg_mul_s16_overflow(arg1, arg2, &mut result) {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(972, "int2mul"));
     }
     Ok(result)
 }
@@ -628,7 +616,7 @@ pub fn int2div(arg1: i16, arg2: i16) -> PgResult<i16> {
     }
     if arg2 == -1 {
         if arg1 == PG_INT16_MIN {
-            return Err(smallint_out_of_range());
+            return Err(smallint_out_of_range(1004, "int2div"));
         }
         return Ok(-arg1);
     }
@@ -745,7 +733,7 @@ pub fn int4abs(arg1: i32) -> PgResult<i32> {
 #[inline]
 pub fn int2abs(arg1: i16) -> PgResult<i16> {
     if arg1 == PG_INT16_MIN {
-        return Err(smallint_out_of_range());
+        return Err(smallint_out_of_range(1242, "int2abs"));
     }
     Ok(if arg1 < 0 { -arg1 } else { arg1 })
 }

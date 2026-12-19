@@ -40,15 +40,16 @@ static C_LOCALE_LCONV: PgLconv = PgLconv {
     n_sign_posn: CHAR_MAX,
 };
 
-// C caches one converted copy guarded by CurrentLocaleConvValid (the monetary/
-// numeric assign hooks invalidate it). We key a process-wide cache on the
-// (lc_monetary, lc_numeric) pair instead: the values are immutable for a given
-// pair, so a stale entry is impossible and no invalidation hook is needed.
+// Converted copies are shared process-wide by (lc_monetary, lc_numeric,
+// database encoding); validity is per backend as C's CurrentLocaleConvValid,
+// so every rebuild after an assign repeats C's encoding lookups and warnings.
 pub fn pglc_localeconv() -> ::types_error::PgResult<&'static PgLconv> {
-    if monetary_and_numeric_are_c() {
-        return Ok(&C_LOCALE_LCONV);
+    if let Some(hit) = crate::setup::current_localeconv() {
+        return Ok(hit);
     }
-    localeconv_non_c()
+    let conv = if monetary_and_numeric_are_c() { &C_LOCALE_LCONV } else { localeconv_non_c()? };
+    crate::setup::set_current_localeconv(Some(conv));
+    Ok(conv)
 }
 
 // wasi-libc's locale is C/POSIX-only — newlocale fails for every other name,
@@ -78,7 +79,10 @@ fn localeconv_non_c() -> ::types_error::PgResult<&'static PgLconv> {
 
     let names = crate::setup::monetary_and_numeric_names();
     let key = (names.0, names.1, mbutils::GetDatabaseEncoding());
-    if let Some(hit) = cache.lock().expect("lconv cache").get(&key) {
+    let hit = cache.lock().expect("lconv cache").get(&key).copied();
+    if let Some(hit) = hit {
+        crate::chklocale::pg_get_encoding_from_locale(Some(&key.1), true)?;
+        crate::chklocale::pg_get_encoding_from_locale(Some(&key.0), true)?;
         return Ok(hit);
     }
     let built: &'static PgLconv = Box::leak(Box::new(read_lconv(&key.0, &key.1)?));
@@ -97,8 +101,8 @@ pub(crate) fn db_encoding_convert(
     raw: &[u8],
 ) -> ::types_error::PgResult<Vec<u8>> {
     Ok(match mbutils::pg_any_to_server(mcx, raw, encoding)? {
-        Some(v) => v.as_slice().to_vec(),
-        None => raw.to_vec(),
+        Some(v) => ::mcx::std_vec_from_slice("pg_locale", v.as_slice())?,
+        None => ::mcx::std_vec_from_slice("pg_locale", raw)?,
     })
 }
 
@@ -119,26 +123,26 @@ fn read_lconv(monetary: &str, numeric: &str) -> ::types_error::PgResult<PgLconv>
             .with_sqlstate(::types_error::ERRCODE_INVALID_PARAMETER_VALUE),
         )
     }
-    fn cstring(s: &str) -> Vec<u8> {
-        let mut v = Vec::with_capacity(s.len() + 1);
+    fn cstring(s: &str) -> ::types_error::PgResult<Vec<u8>> {
+        let mut v = ::mcx::std_vec_with_capacity::<u8>("pg_locale", s.len() + 1)?;
         v.extend_from_slice(s.as_bytes());
         v.push(0);
-        v
+        Ok(v)
     }
     // Copy the raw bytes while the locale is still installed: localeconv's
     // pointers are only valid until we restore/free it. They are in the
     // locale's encoding; the conversion into the database encoding happens
     // below (pg_locale.c:593-618).
-    unsafe fn own(p: *const c_char) -> Vec<u8> {
+    unsafe fn own(p: *const c_char) -> ::types_error::PgResult<Vec<u8>> {
         if p.is_null() {
-            Vec::new()
+            Ok(Vec::new())
         } else {
-            unsafe { CStr::from_ptr(p) }.to_bytes().to_vec()
+            ::mcx::std_vec_from_slice("pg_locale", unsafe { CStr::from_ptr(p) }.to_bytes())
         }
     }
 
-    let mon_c = cstring(monetary);
-    let num_c = cstring(numeric);
+    let mon_c = cstring(monetary)?;
+    let num_c = cstring(numeric)?;
 
     // localeconv() returns a pointer to a process-global static struct (POSIX
     // does not require it to be thread-safe, and glibc's is not). Even with the
@@ -188,15 +192,17 @@ fn read_lconv(monetary: &str, numeric: &str) -> ::types_error::PgResult<PgLconv>
             None
         } else {
             let lc = &*lc;
-            Some((
-                own(lc.decimal_point),
-                own(lc.thousands_sep),
-                own(lc.mon_decimal_point),
-                own(lc.mon_thousands_sep),
-                own(lc.mon_grouping),
-                own(lc.currency_symbol),
-                own(lc.positive_sign),
-                own(lc.negative_sign),
+            // Copies are fallible (ERROR 53200); the result is unwrapped only
+            // after the locale object below is restored and freed.
+            Some((|| -> ::types_error::PgResult<_> { Ok((
+                own(lc.decimal_point)?,
+                own(lc.thousands_sep)?,
+                own(lc.mon_decimal_point)?,
+                own(lc.mon_thousands_sep)?,
+                own(lc.mon_grouping)?,
+                own(lc.currency_symbol)?,
+                own(lc.positive_sign)?,
+                own(lc.negative_sign)?,
                 lc.frac_digits as i8,
                 lc.p_cs_precedes as i8,
                 lc.n_cs_precedes as i8,
@@ -204,7 +210,7 @@ fn read_lconv(monetary: &str, numeric: &str) -> ::types_error::PgResult<PgLconv>
                 lc.n_sep_by_space as i8,
                 lc.p_sign_posn as i8,
                 lc.n_sign_posn as i8,
-            ))
+            )) })())
         };
         // Restore this thread's previous locale (possibly LC_GLOBAL_LOCALE)
         // before freeing ours — freeing the installed locale is undefined.
@@ -214,6 +220,7 @@ fn read_lconv(monetary: &str, numeric: &str) -> ::types_error::PgResult<PgLconv>
         let Some(v) = out else {
             return Err(bad("lc_monetary", monetary));
         };
+        let v = v?;
         // pg_locale.c:593-618: convert from the encoding implied by
         // LC_NUMERIC (decimal_point, thousands_sep) / LC_MONETARY (the rest)
         // into the database encoding; an unidentifiable encoding (-1) means

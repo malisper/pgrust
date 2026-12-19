@@ -435,6 +435,12 @@ fn gid_helpers() {
     // sscanf-shaped: "%u" consumes the digits, the reconstruction rejects
     // the non-canonical spelling; a zero xid raises 08P01 (twophase.c:2688).
     assert!(!crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_+3_77").unwrap());
+    // sscanf %u skips isspace(), VT and FF included: the digits still parse
+    // (the canonical spelling then mismatches; a zero xid still errors).
+    assert!(!crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_3_\x0b77").unwrap());
+    assert!(!crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_\x0c3_77").unwrap());
+    let err = crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_3_\x0b0").unwrap_err();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_PROTOCOL_VIOLATION);
     assert!(!crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_3_077").unwrap());
     let err = crate::IsTwoPhaseTransactionGidForSubid(3, "pg_gid_3_0").unwrap_err();
     assert_eq!(err.sqlstate(), types_error::ERRCODE_PROTOCOL_VIOLATION);
@@ -633,4 +639,14 @@ fn close_failure_message_carries_the_os_error() {
 fn errno_str(en: i32) -> String {
     // SAFETY: strerror returns a static NUL-terminated string for a known errno.
     unsafe { std::ffi::CStr::from_ptr(libc::strerror(en)) }.to_string_lossy().into_owned()
+}
+
+// audit fp-transam-twophase#1: abort between StartPrepare/EndPrepare frees the records buffer.
+#[test]
+fn abort_drops_the_prepare_records_buffer() {
+    let _g = test_lock();
+    setup();
+    crate::core::prepare_builder_for_tests(true);
+    crate::AtAbort_Twophase();
+    assert!(!crate::core::prepare_builder_for_tests(false));
 }

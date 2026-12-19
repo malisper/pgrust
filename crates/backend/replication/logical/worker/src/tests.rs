@@ -1,5 +1,51 @@
 use types_core::{InvalidRepOriginId, InvalidXLogRecPtr};
 
+#[test]
+fn apply_wait_returns_on_latch_without_waiting_for_timeout() {
+    use types_storage::waiteventset::{WaitEvent, WaitEventSetHandle, WL_LATCH_SET, WL_TIMEOUT};
+    use waiteventset_seams as wes;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    static WAITS: AtomicUsize = AtomicUsize::new(0);
+
+    wes::create_wait_event_set_current_owner::set(|_| Ok(WaitEventSetHandle::new(1)));
+    wes::add_wait_event_to_set::set(|_, _, _, _, _| Ok(0));
+    wes::free_wait_event_set::set(|_| {});
+    wes::wait_event_set_wait_one::set(|_, timeout, event| {
+        assert_eq!(timeout, super::NAPTIME_PER_CYCLE);
+        assert_eq!(event, super::WAIT_EVENT_LOGICAL_APPLY_MAIN);
+        match WAITS.fetch_add(1, SeqCst) {
+            0 => Ok(Some(WaitEvent { events: WL_LATCH_SET, ..WaitEvent::default() })),
+            1 => Ok(None),
+            2 => Ok(Some(WaitEvent {
+                events: super::WL_SOCKET_READABLE,
+                ..WaitEvent::default()
+            })),
+            _ => panic!("unexpected extra wait"),
+        }
+    });
+    postgres_seams::check_for_interrupts::set(|| {
+        assert_eq!(WAITS.load(SeqCst), 1);
+        let latch = init_small::globals::MyLatch().unwrap();
+        assert!(!latch::latch_ref(latch).is_set());
+        Ok(())
+    });
+    let latch = latch::allocate_local_latch();
+    latch::InitLatch(latch);
+    init_small::globals::SetMyLatch(Some(latch));
+    latch::SetLatch(latch);
+    assert_eq!(super::wait_for_apply(-1, super::NAPTIME_PER_CYCLE).unwrap(), WL_LATCH_SET);
+
+    assert_eq!(WAITS.load(SeqCst), 1, "latch wake must return to apply loop");
+    assert_eq!(super::wait_for_apply(-1, super::NAPTIME_PER_CYCLE).unwrap(), WL_TIMEOUT);
+    assert_eq!(
+        super::wait_for_apply(-1, super::NAPTIME_PER_CYCLE).unwrap(),
+        super::WL_SOCKET_READABLE
+    );
+    init_small::globals::SetMyLatch(None);
+    latch::free_local_latch(latch);
+}
+
 // replorigin_reset (worker.c) as a before_shmem_exit hook: the exit drain of
 // a dying worker must clear the session-origin advance state BEFORE
 // ShutdownPostgres aborts the pending remote transaction, or the abort
@@ -298,6 +344,17 @@ fn stream_options_negotiate_by_server_version() {
 // maybe_reread_subscription (worker.c:4064): a superuser-owned subscription
 // whose owner loses superuser must restart (row
 // a186-candidate-fp-logical-worker-p2-ff9cfa15c8364174721a-1).
+// InitializeLogRepWorker (worker.c:4730) on a subscription disabled during
+// startup calls apply_worker_exit: the leader forgets its launcher start
+// time and exits, a tablesync worker just exits, and a parallel apply worker
+// returns and keeps running for its leader to shut down.
+#[test]
+fn subscription_disabled_during_startup_follows_apply_worker_exit() {
+    assert_eq!(super::startup_disabled_action(false, false), (true, true));
+    assert_eq!(super::startup_disabled_action(true, false), (false, true));
+    assert_eq!(super::startup_disabled_action(false, true), (false, false));
+}
+
 #[test]
 fn owner_superuser_revoked_predicate() {
     assert!(super::owner_superuser_revoked(true, false));
@@ -509,8 +566,9 @@ fn start_replication_gates_options_on_publisher_version() {
     let streamed = super::start_replication_command(
         160000, "s", 0, &pubs, false, "any", Some("parallel"), false,
     );
-    assert!(streamed.contains("(proto_version '4', streaming 'parallel', publication_names"));
-    assert!(!streamed.contains("origin") && !streamed.contains("two_phase"));
+    assert!(streamed
+        .contains("(proto_version '4', streaming 'parallel', origin 'any', publication_names"));
+    assert!(!streamed.contains("two_phase"));
 }
 
 // ProcessParallelApplyMessages (applyparallelworker.c:1141): a pool worker
@@ -535,9 +593,9 @@ fn leader_reports_lost_connection_for_a_silently_exited_pa_worker() {
     super::parallel::ProcessParallelApplyMessages().unwrap();
     // The leader's exit releases every pooled worker's segment
     // (dsm_backend_shutdown): the registry no longer holds its queue.
-    let before = super::parallel::test_registry_len();
+    assert!(super::parallel::test_registry_holds(&w));
     super::parallel::pa_release_pool_dsm();
-    assert_eq!(super::parallel::test_registry_len(), before - 1);
+    assert!(!super::parallel::test_registry_holds(&w));
     super::parallel::ProcessParallelApplyMessages().unwrap();
 }
 
@@ -700,4 +758,70 @@ fn tablesync_slot_drop_triages_results_like_c() {
     cancelled.status = ExecStatus::Error;
     cancelled.diag = Some(ErrorFields { sqlstate: "57014".to_string(), ..Default::default() });
     assert!(matches!(drop_slot_outcome(&cancelled, true), DropSlotOutcome::Failed));
+}
+
+// handle_streamed_transaction (worker.c:579) reads the streamed XID through
+// pq_getmsgint, so a message truncated inside the XID is pq_copymsgbytes'
+// "insufficient data left in message"; only a complete zero XID is "invalid
+// transaction ID in streamed replication transaction".
+#[test]
+fn streamed_message_truncated_in_xid_is_insufficient_data() {
+    let cx = mcx::MemoryContext::new("t");
+    // SAFETY: `cx` outlives every use within this test.
+    let mcx: mcx::Mcx<'static> = unsafe { std::mem::transmute(cx.mcx()) };
+    super::stream_apply::IN_STREAMED_TRANSACTION.set(true);
+    super::stream_apply::STREAM_XID.set(700);
+
+    let short = [b'I', 0, 0, 2];
+    let err = super::stream_apply::handle_streamed_transaction(mcx, b'I', &short).err().unwrap();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_PROTOCOL_VIOLATION);
+    assert_eq!(err.message(), "insufficient data left in message");
+
+    let zero = [b'I', 0, 0, 0, 0];
+    let err = super::stream_apply::handle_streamed_transaction(mcx, b'I', &zero).err().unwrap();
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_PROTOCOL_VIOLATION);
+    assert_eq!(err.message(), "invalid transaction ID in streamed replication transaction");
+
+    super::stream_apply::IN_STREAMED_TRANSACTION.set(false);
+    super::stream_apply::STREAM_XID.set(types_core::InvalidTransactionId);
+}
+
+// worker.c:3919: force is %d and every LSN is %X/%X.
+#[test]
+fn feedback_debug_line_matches_c_format() {
+    assert_eq!(
+        super::feedback_debug_line(true, 0x1_0000_0010, 0x20, 0x30),
+        "sending feedback (force 1) to recv 1/10, write 0/20, flush 0/30"
+    );
+    assert_eq!(
+        super::feedback_debug_line(false, 0, 0, 0),
+        "sending feedback (force 0) to recv 0/0, write 0/0, flush 0/0"
+    );
+}
+
+// maybe_reread_subscription's LOG lines carry C's exact wording (worker.c:4005,
+// 4019, 4050, 4054); stream_open_file's DEBUG1 line (worker.c:4354).
+#[test]
+fn reread_and_stream_open_messages_match_c() {
+    use super::{reread_change_message, RereadChange};
+    assert_eq!(
+        reread_change_message(RereadChange::Removed, "s", false),
+        "logical replication worker for subscription \"s\" will stop because the subscription was removed"
+    );
+    assert_eq!(
+        reread_change_message(RereadChange::Disabled, "s", true),
+        "logical replication worker for subscription \"s\" will stop because the subscription was disabled"
+    );
+    assert_eq!(
+        reread_change_message(RereadChange::ParamChange, "s", false),
+        "logical replication worker for subscription \"s\" will restart because of a parameter change"
+    );
+    assert_eq!(
+        reread_change_message(RereadChange::ParamChange, "s", true),
+        "logical replication parallel apply worker for subscription \"s\" will stop because of a parameter change"
+    );
+    assert_eq!(
+        super::stream_apply::stream_open_file_message("16394-742.changes"),
+        "opening file \"16394-742.changes\" for streamed changes"
+    );
 }

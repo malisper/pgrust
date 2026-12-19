@@ -10,17 +10,20 @@ use crate::{
     loc, report, try_with_pm, with_pm, PMState, LOCK_FILE_LINE_LISTEN_ADDR, LOCK_FILE_LINE_PM_STATUS,
     LOCK_FILE_LINE_SOCKET_DIR, MAXLISTEN, PM_STATUS_STARTING,
 };
+use elog::PCT_M;
 
 const PROGNAME: &str = "postgres";
 // The startup log banner stays pgrust-first REGARDLESS of
 // pgrust.version_string_style (dl-verstring ruling 2026-08-06): it is
 // human/ops-facing, not parser-facing — the GUC exists for clients that
 // parse SQL version() (adt_misc::introspect has the rationale). Both
-// version numbers come from guc_tables::consts, the single source of truth.
+// version numbers and the build id come from guc_tables::consts, the single
+// source of truth: "pgrust 0.4-beta, build 1a2b3c4 (PostgreSQL 18.6
+// compatible)", the same pgrust identity version() carries.
 static PG_VERSION_STR: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
-        "pgrust {} (PostgreSQL {} compatible)",
-        guc_tables::consts::PGRUST_VERSION,
+        "{} (PostgreSQL {} compatible)",
+        guc_tables::consts::pgrust_identity(),
         guc_tables::consts::PG_COMPAT_VERSION,
     )
 });
@@ -71,7 +74,100 @@ fn getInstallationPaths(argv0: &str) {
     // lib/ tree).
 }
 
-fn checkControlFile() {
+/// postmaster.c:599's getopt(3) optstring, expanded the way getopt does:
+/// bundled no-argument flags (`-Fs`), an inline or following argument for
+/// `X:` options, `--name=value` through the `-:` entry and `--` ending the
+/// options (any argument past it is a non-option).
+const POSTMASTER_OPTSTRING: &str = "B:bC:c:D:d:EeFf:h:ijk:lN:OPp:r:S:sTt:W:-:";
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GetoptError {
+    RequiresArgument(char),
+    UnknownOption(char),
+    NonOption(String),
+}
+
+pub(crate) fn getopt_tokens(args: &[String]) -> Result<Vec<(char, Option<String>)>, GetoptError> {
+    match getopt_tokens_partial(args) {
+        (tokens, None) => Ok(tokens),
+        (_, Some(err)) => Err(err),
+    }
+}
+
+/// getopt(3) is incremental: postmaster.c:650 acts on each option before
+/// the next is examined, so the tokens ahead of a lexical failure still
+/// apply (their GUC errors win over the later "illegal option").
+pub(crate) fn getopt_tokens_partial(
+    args: &[String],
+) -> (Vec<(char, Option<String>)>, Option<GetoptError>) {
+    let takes_arg = |c: char| -> Option<bool> {
+        if c == ':' {
+            return None;
+        }
+        let i = POSTMASTER_OPTSTRING.find(c)?;
+        Some(POSTMASTER_OPTSTRING[i + 1..].starts_with(':'))
+    };
+    let mut tokens = Vec::new();
+    // glibc getopt permutes argv: every option is processed and the first
+    // non-option is left for postmaster.c's optind < argc check.
+    let mut first_nonopt: Option<String> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if arg == "--" {
+            let err = first_nonopt
+                .or_else(|| it.next().cloned())
+                .map(GetoptError::NonOption);
+            return (tokens, err);
+        }
+        let Some(rest) = arg.strip_prefix('-').filter(|r| !r.is_empty()) else {
+            if GETOPT_PERMUTES {
+                first_nonopt.get_or_insert_with(|| arg.clone());
+                continue;
+            }
+            return (tokens, Some(GetoptError::NonOption(arg.clone())));
+        };
+        let mut chars = rest.char_indices();
+        while let Some((i, opt)) = chars.next() {
+            let tail = &rest[i + opt.len_utf8()..];
+            match takes_arg(opt) {
+                None => return (tokens, Some(GetoptError::UnknownOption(opt))),
+                Some(false) => tokens.push((opt, None)),
+                Some(true) => {
+                    let optarg = if !tail.is_empty() {
+                        tail.to_string()
+                    } else if let Some(next) = it.next() {
+                        next.clone()
+                    } else {
+                        return (tokens, Some(GetoptError::RequiresArgument(opt)));
+                    };
+                    tokens.push((opt, Some(optarg)));
+                    break;
+                }
+            }
+        }
+    }
+    (tokens, first_nonopt.map(GetoptError::NonOption))
+}
+
+const GETOPT_PERMUTES: bool = cfg!(target_os = "linux");
+
+/// atoi(3): optional C-locale whitespace and sign, then the longest digit
+/// prefix; anything else yields 0. Saturates instead of overflowing.
+pub(crate) fn c_atoi(s: &str) -> i32 {
+    let t = s.trim_start_matches(|c: char| c.is_ascii() && pg_string::isspace_c_locale(c as u8));
+    let (sign, digits) = match t.as_bytes().first() {
+        Some(b'-') => (-1i64, &t[1..]),
+        Some(b'+') => (1, &t[1..]),
+        _ => (1, t),
+    };
+    let mut v: i64 = 0;
+    for b in digits.bytes().take_while(|b| b.is_ascii_digit()) {
+        v = (v * 10 + (b - b'0') as i64).min(i32::MAX as i64 + 1);
+    }
+    (sign * v).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+fn checkControlFile(progname: &str) {
     // C: snprintf(path, "%s/%s", DataDir, XLOG_CONTROL_FILE) — absolute, this
     // runs before ChangeToDataDir.
     let data_dir = init_small::globals::DataDir().unwrap_or("");
@@ -83,7 +179,7 @@ fn checkControlFile() {
             // with %m (strerror), not Rust's "(os error N)" rendering.
             let errnum = e.raw_os_error().unwrap_or(0);
             write_stderr(format!(
-                "{PROGNAME}: could not find the database system\nExpected to find it in the directory \"{data_dir}\",\nbut could not open file \"{path}\": {}\n",
+                "{progname}: could not find the database system\nExpected to find it in the directory \"{data_dir}\",\nbut could not open file \"{path}\": {}\n",
                 elog::errno::strerror(errnum)
             ));
             ExitPostmaster(2);
@@ -148,79 +244,42 @@ fn set_config_argv(name: &str, value: &str) -> PgResult<()> {
     guc::SetConfigOption(name, Some(value), GucContext::PGC_POSTMASTER, GucSource::PGC_S_ARGV)
 }
 
-/// `postgres --check` (main.c:206 -> BootstrapModeMain(check_only=true)):
-/// the probe initdb's test_config_settings runs for every candidate
-/// `max_connections` / `shared_buffers` pair, keeping the largest pair whose
-/// probe exits 0. C parses bootstrap's option set ("B:c:d:D:Fkr:X:-:"), sets
-/// each GUC at PGC_POSTMASTER / PGC_S_ARGV (a bad value is a hard error),
-/// checks the data directory, sizes shared memory and exits 0. Refusing the
-/// probe outright (the v0.3-beta behaviour) made initdb pointed at pgrust
-/// fall back to its minimum trial — shared_buffers = 400kB, max_connections
-/// = 20 — so every cluster initialized that way ran on 50 shared buffers and
-/// the regression suite died with "no unpinned buffers available".
-/// Shared memory is not a constraint here (buffers live on the heap), so a
-/// successful parse + data directory is the whole check.
-/// The one PGDATA read (determinism lint: raw env sites are a ratchet budget
-/// per file; both the postmaster and the --check probe go through here).
-fn pgdata_from_env() -> Option<String> {
-    std::env::var("PGDATA").ok()
+/// postmaster.c:599 getopt(3) with opterr set: libc's own diagnostic names
+/// argv[0] verbatim (glibc or macOS libc wording), then the common help hint with
+/// progname; a stray non-option argument is postmaster.c:754-758.
+pub(crate) fn getopt_failure_message(argv0: &str, progname: &str, err: &GetoptError) -> String {
+    let help = format!("Try \"{progname} --help\" for more information.\n");
+    match err {
+        // glibc quotes the option letter; BSD/macOS libc does not.
+        GetoptError::RequiresArgument(opt) if GETOPT_PERMUTES => {
+            format!("{argv0}: option requires an argument -- '{opt}'\n{help}")
+        }
+        GetoptError::UnknownOption(opt) if GETOPT_PERMUTES => {
+            format!("{argv0}: invalid option -- '{opt}'\n{help}")
+        }
+        GetoptError::RequiresArgument(opt) => {
+            format!("{argv0}: option requires an argument -- {opt}\n{help}")
+        }
+        GetoptError::UnknownOption(opt) => format!("{argv0}: illegal option -- {opt}\n{help}"),
+        GetoptError::NonOption(arg) => format!("{progname}: invalid argument: \"{arg}\"\n{help}"),
+    }
 }
 
-pub fn CheckMain(argv: &[String]) -> PgResult<()> {
-    guc_seams::initialize_guc_options::call()?;
-    let mut datadir: Option<String> = None;
-    let mut args = argv.iter().skip(2).peekable();
-    let mut fail = |msg: String| -> ! {
-        write_stderr(format!("{PROGNAME}: {msg}\n"));
-        std::process::exit(1)
-    };
-    while let Some(arg) = args.next() {
-        let Some(rest) = arg.strip_prefix('-') else {
-            fail(format!("invalid argument: \"{arg}\""));
-        };
-        let (opt, inline_val) = if let Some(long) = rest.strip_prefix('-') {
-            ('-', Some(long.to_string()))
-        } else {
-            let mut cs = rest.chars();
-            let o = cs.next().unwrap_or('\0');
-            let tail: String = cs.collect();
-            (o, if tail.is_empty() { None } else { Some(tail) })
-        };
-        let mut val = || -> String {
-            inline_val.clone().or_else(|| args.next().cloned()).unwrap_or_else(|| {
-                fail(format!("option requires an argument -- {opt}"))
-            })
-        };
-        match opt {
-            'B' => set_config_argv("shared_buffers", &val())?,
-            'c' | '-' => {
-                let optarg = val();
-                let (name, value) = parse_long_option(&optarg);
-                let Some(value) = value else {
-                    fail(if opt == '-' {
-                        format!("--{optarg} requires a value")
-                    } else {
-                        format!("-c {optarg} requires a value")
-                    });
-                };
-                set_config_argv(&name, &value)?;
-            }
-            'D' => datadir = Some(val()),
-            'd' | 'r' | 'X' => {
-                let _ = val();
-            }
-            'F' => set_config_argv("fsync", "false")?,
-            'k' => {}
-            _ => fail(format!("invalid argument: \"{arg}\"")),
-        }
+/// postmaster.c:880-897: every environ entry, byte-preserving in C; a
+/// non-UTF-8 entry is rendered lossily rather than aborting the boot.
+pub(crate) fn environment_dump() -> String {
+    let mut si = String::from("initial environment dump:");
+    for (k, v) in std::env::vars_os() {
+        si.push_str(&format!("\n{}={}", k.to_string_lossy(), v.to_string_lossy()));
     }
-    let datadir = datadir.or_else(pgdata_from_env).unwrap_or_else(|| {
-        fail("no data directory specified".to_string())
-    });
-    if !std::path::Path::new(&datadir).is_dir() {
-        fail(format!("data directory \"{datadir}\" does not exist"));
-    }
-    std::process::exit(0)
+    si
+}
+
+/// The one PGDATA read (determinism lint: raw env sites are a ratchet budget
+/// per file).
+#[cfg(pgrust_sim)]
+fn pgdata_from_env() -> Option<String> {
+    std::env::var("PGDATA").ok()
 }
 
 pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
@@ -245,7 +304,9 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     let postmaster_context = mcx::MemoryContext::new("Postmaster");
     let _mcx = postmaster_context.mcx();
 
-    getInstallationPaths(argv.first().map(|s| s.as_str()).unwrap_or(PROGNAME));
+    let argv0 = argv.first().map(|s| s.as_str()).unwrap_or(PROGNAME);
+    let progname = pg_path::get_progname(argv0);
+    getInstallationPaths(argv0);
 
     crate::crash_signals::install_crash_signal_reporter();
 
@@ -284,33 +345,15 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     guc_seams::initialize_guc_options::call()?;
     stack_depth::adjust_max_stack_depth_from_rlimit()?;
 
-    let mut args = argv.iter().skip(1).peekable();
-    while let Some(arg) = args.next() {
-        let Some(rest) = arg.strip_prefix('-') else {
-            write_stderr(format!("{PROGNAME}: invalid argument: \"{arg}\"\nTry \"{PROGNAME} --help\" for more information.\n"));
-            ExitPostmaster(1);
-        };
-        let (opt, mut inline_val) = if let Some(long) = rest.strip_prefix('-') {
-            ('-', Some(long.to_string()))
-        } else {
-            let mut cs = rest.chars();
-            let o = cs.next().unwrap_or('\0');
-            let tail: String = cs.collect();
-            (o, if tail.is_empty() { None } else { Some(tail) })
-        };
-        let mut take_val = |args: &mut std::iter::Peekable<std::iter::Skip<std::slice::Iter<String>>>| {
-            inline_val.take().or_else(|| args.next().cloned()).unwrap_or_else(|| {
-                write_stderr(format!("{PROGNAME}: option requires an argument -- {opt}\n"));
-                ExitPostmaster(1);
-            })
-        };
+    let (tokens, getopt_err) = getopt_tokens_partial(&argv[1..]);
+    for (opt, optarg) in tokens {
+        let optarg = optarg.unwrap_or_default();
         match opt {
-            'B' => set_config_argv("shared_buffers", &take_val(&mut args))?,
+            'B' => set_config_argv("shared_buffers", &optarg)?,
             'b' => init_small::globals::SetIsBinaryUpgrade(true),
-            'C' => output_config_variable = Some(take_val(&mut args)),
+            'C' => output_config_variable = Some(optarg),
             '-' | 'c' => {
-                let optarg = take_val(&mut args);
-                // postmaster.c:617-627: a misplaced must-be-first subprogram
+                                // postmaster.c:617-627: a misplaced must-be-first subprogram
                 // option (--boot, --check, --describe-config, --single, ...)
                 // is a syntax error, not a GUC.
                 if opt == '-'
@@ -335,55 +378,56 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                 };
                 set_config_argv(&name, &value)?;
             }
-            'D' => user_d_option = Some(take_val(&mut args)),
+            'D' => user_d_option = Some(optarg),
             'd' => {
-                let v: i32 = take_val(&mut args).parse().unwrap_or(0);
-                postgres_seams::set_debug_options::call(v, GucContext::PGC_POSTMASTER as i32 as u8)?;
+                postgres_seams::set_debug_options::call(c_atoi(&optarg), GucContext::PGC_POSTMASTER as i32 as u8)?;
             }
             'E' => set_config_argv("log_statement", "all")?,
             'e' => set_config_argv("datestyle", "euro")?,
             'F' => set_config_argv("fsync", "false")?,
             'f' => {
-                let v = take_val(&mut args);
+                let v = optarg;
                 if !postgres_seams::set_plan_disabling_options::call(
                     &v,
                     GucContext::PGC_POSTMASTER as i32 as u8,
                 )? {
-                    write_stderr(format!("{PROGNAME}: invalid argument for option -f: \"{v}\"\n"));
+                    write_stderr(format!("{progname}: invalid argument for option -f: \"{v}\"\n"));
                     ExitPostmaster(1);
                 }
             }
-            'h' => set_config_argv("listen_addresses", &take_val(&mut args))?,
+            'h' => set_config_argv("listen_addresses", &optarg)?,
             'i' => set_config_argv("listen_addresses", "*")?,
             'j' => {}
-            'k' => set_config_argv("unix_socket_directories", &take_val(&mut args))?,
+            'k' => set_config_argv("unix_socket_directories", &optarg)?,
             'l' => set_config_argv("ssl", "true")?,
-            'N' => set_config_argv("max_connections", &take_val(&mut args))?,
+            'N' => set_config_argv("max_connections", &optarg)?,
             'O' => set_config_argv("allow_system_table_mods", "true")?,
             'P' => set_config_argv("ignore_system_indexes", "true")?,
-            'p' => set_config_argv("port", &take_val(&mut args))?,
-            'r' => {
-                let _ = take_val(&mut args);
-            }
-            'S' => set_config_argv("work_mem", &take_val(&mut args))?,
+            'p' => set_config_argv("port", &optarg)?,
+            'r' => {}
+            'S' => set_config_argv("work_mem", &optarg)?,
             's' => set_config_argv("log_statement_stats", "true")?,
             'T' => set_config_argv("send_abort_for_crash", "true")?,
             't' => {
-                let v = take_val(&mut args);
+                let v = optarg;
                 match postgres_seams::get_stats_option_name::call(&v) {
                     Some(name) => set_config_argv(name, "true")?,
                     None => {
-                        write_stderr(format!("{PROGNAME}: invalid argument for option -t: \"{v}\"\n"));
+                        write_stderr(format!("{progname}: invalid argument for option -t: \"{v}\"\n"));
                         ExitPostmaster(1);
                     }
                 }
             }
-            'W' => set_config_argv("post_auth_delay", &take_val(&mut args))?,
+            'W' => set_config_argv("post_auth_delay", &optarg)?,
             _ => {
-                write_stderr(format!("Try \"{PROGNAME} --help\" for more information.\n"));
+                write_stderr(format!("Try \"{progname} --help\" for more information.\n"));
                 ExitPostmaster(1);
             }
         }
+    }
+    if let Some(err) = getopt_err {
+        write_stderr(getopt_failure_message(argv0, progname, &err));
+        ExitPostmaster(1);
     }
 
     // §9 provider seam (dst-p3-scheduler; COMPOSE FINDING 1): under sim cfg
@@ -407,20 +451,25 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
             Some(dd) => match vfs::sim_boot::compose_boot_namespace(&dd) {
                 Ok(line) => write_stderr(format!("{line}\n")),
                 Err(e) => {
-                    write_stderr(format!("{PROGNAME}: sim asset ingest failed: {e}\n"));
+                    write_stderr(format!("{progname}: sim asset ingest failed: {e}\n"));
                     ExitPostmaster(2);
                 }
             },
             None => {
                 write_stderr(format!(
-                    "{PROGNAME}: sim boot requires -D or PGDATA (the asset-manifest datadir root)\n"
+                    "{progname}: sim boot requires -D or PGDATA (the asset-manifest datadir root)\n"
                 ));
                 ExitPostmaster(2);
             }
         }
     }
 
-    if !guc_seams::select_config_files::call(user_d_option.as_deref(), PROGNAME)? {
+    let restart_config = crate::supervisor::take_restart_config();
+    let restored = match &restart_config {
+        Some((_, image)) => restore_settings(image)?,
+        None => false,
+    };
+    if !restored && !guc_seams::select_config_files::call(user_d_option.as_deref(), progname)? {
         ExitPostmaster(2);
     }
 
@@ -441,7 +490,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
         let flags = guc::GetConfigOptionFlags(name, true)?;
         if flags & types_guc::GUC_RUNTIME_COMPUTED == 0 {
             let config_val = guc::GetConfigOption(name, false, false)?;
-            println!("{}", config_val.as_deref().unwrap_or(""));
+            put_config_value(config_val.as_deref().unwrap_or(""));
             ExitPostmaster(0);
         }
         // A runtime-computed GUC will be printed later on; silence any LOG
@@ -456,7 +505,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     }
 
     miscinit_seams::check_data_dir::call()?;
-    checkControlFile();
+    checkControlFile(progname);
     miscinit::ChangeToDataDir()?;
 
     let su_reserved = guc_tables::vars::SuperuserReservedConnections.read();
@@ -464,7 +513,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     let max_connections = init_small::globals::MaxConnections();
     if su_reserved + reserved >= max_connections {
         write_stderr(format!(
-            "{PROGNAME}: \"superuser_reserved_connections\" ({su_reserved}) plus \"reserved_connections\" ({reserved}) must be less than \"max_connections\" ({max_connections})\n"
+            "{progname}: \"superuser_reserved_connections\" ({su_reserved}) plus \"reserved_connections\" ({reserved}) must be less than \"max_connections\" ({max_connections})\n"
         ));
         ExitPostmaster(1);
     }
@@ -486,15 +535,16 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
             .finish(loc(857, "PostmasterMain"));
     }
 
+    // D3793: an explicit part cache setting larger than what the memory limit leaves is FATAL, with the settings' other
+    // checks and before the data directory's lock (the limit is read and published now, before any backend)
+    let (limit, limit_source) = memruntime::limit_at_start();
+    launch_backend::rtpool::gravity_memory_check_at_start(limit, limit_source)?;
+
     // CheckDateTokenTables: a static-order assertion over datetime.c tables;
     // that unit (and its tables) is unported — nothing to check yet.
 
     if elog::message_level_is_interesting(DEBUG3) {
-        let mut si = String::from("initial environment dump:");
-        for (k, v) in std::env::vars() {
-            si.push_str(&format!("\n{k}={v}"));
-        }
-        crate::report_internal(DEBUG3, si, 891, "PostmasterMain");
+        crate::report_internal(DEBUG3, environment_dump(), 891, "PostmasterMain");
     }
 
     miscinit::CreateDataDirLockFile(true)?;
@@ -511,8 +561,15 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
         janitor_seams::janitor_register::call()?;
     }
 
+    // pgrust-only: the instance aux sizes its auxiliary slot and binds its
+    // control listeners here, before MaxBackends and shared memory.
+    instaux::postmaster_start()?;
+
     miscinit_seams::process_shared_preload_libraries::call()?;
     miscinit_seams::process_preload_contrib::call()?;
+    // gravity: the columnar catalog pre-warm's static worker (docs/gravity/hosts.md)
+    launch_backend::rtpool::gravity_prewarm_register()?;
+    pgrc_maint::register()?;
 
     if guc_tables::vars::EnableSSL.read() {
         be_secure::secure_initialize(true)?;
@@ -547,7 +604,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     // the runtime-computed value is meaningful now (and not yet shared).
     if let Some(name) = output_config_variable.as_deref() {
         let config_val = guc::GetConfigOption(name, false, false)?;
-        println!("{}", config_val.as_deref().unwrap_or(""));
+        put_config_value(config_val.as_deref().unwrap_or(""));
         ExitPostmaster(0);
     }
 
@@ -570,19 +627,30 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     xlogrecovery_seams::remove_promote_signal_files::call();
     syslogger_seams::remove_logrotate_signal_files::call();
 
-    match std::fs::remove_file(LOG_METAINFO_DATAFILE) {
+    let crash_restart = crate::supervisor::is_crash_restart();
+    let metainfo = if crash_restart { Ok(()) } else { std::fs::remove_file(LOG_METAINFO_DATAFILE) };
+    match metainfo {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
             let _ = elog::ereport(LOG)
+                .with_saved_errno(e.raw_os_error().unwrap_or(0))
                 .errcode_for_file_access()
-                .errmsg(format!("could not remove file \"{LOG_METAINFO_DATAFILE}\": {e}"))
+                .errmsg(format!("could not remove file \"{LOG_METAINFO_DATAFILE}\": {PCT_M}"))
                 .finish(loc(1068, "PostmasterMain"));
         }
     }
 
     if guc_tables::vars::Logging_collector.read() {
+        syslogger::set_resume_current_files(crash_restart);
         StartSysLogger();
+    }
+    for l in crate::supervisor::take_crash_report() {
+        let mut b = elog::ereport(LOG).errmsg(l.message);
+        if let Some(d) = l.detail {
+            b = b.errdetail(d);
+        }
+        let _ = b.finish(loc(l.line, l.func));
     }
 
     // If we are in fact disabling logging to stderr, first emit a log
@@ -600,7 +668,10 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
 
     elog::config::set_where_to_send_output(types_dest_none());
 
-    report(LOG, format!("starting {}", *PG_VERSION_STR), 1105, "PostmasterMain");
+    // A crash-restarted generation continues C's postmaster: no new banner.
+    if !crate::supervisor::is_crash_restart() {
+        report(LOG, format!("starting {}", *PG_VERSION_STR), 1105, "PostmasterMain");
+    }
 
     // pgrust extension (GL-STRDEFECTS-1 witness): the regexp engine tiers
     // are a build property (RE2 links only where libre2 existed at build) —
@@ -628,7 +699,25 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
 
     ipc_seams::on_proc_exit::call(close_server_ports_cb, 0);
 
-    let listen_addresses = guc_tables::vars::ListenAddresses.read();
+    // A crash-restarted generation listens on the first generation's
+    // sockets and records its postmaster.pid lines: C's postmaster never
+    // reopens them after a crash, whatever the config file now says.
+    let (mut listen_line, mut socket_dir_line) = (String::new(), String::new());
+    if crash_restart {
+        if pqcomm_seams::adopt_inherited_listen_sockets::is_installed() {
+            (listen_line, socket_dir_line) = with_pm(|pm| {
+                pqcomm_seams::adopt_inherited_listen_sockets::call(&mut pm.listen_sockets)
+            })?;
+        }
+        if !socket_dir_line.is_empty() {
+            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_SOCKET_DIR, &socket_dir_line)?;
+        }
+        miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, &listen_line)?;
+        listen_addr_saved = true;
+    }
+
+    let listen_addresses =
+        if crash_restart { None } else { guc_tables::vars::ListenAddresses.read() };
     if let Some(listen_addresses) = listen_addresses.filter(|s| !s.is_empty()) {
         let mut success = 0;
         // SplitGUCList(rawstring, ',', &elemlist) (postmaster.c:1125): empty
@@ -659,6 +748,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                     success += 1;
                     if !listen_addr_saved {
                         miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, curhost)?;
+                        listen_line.clone_from(curhost);
                         listen_addr_saved = true;
                     }
                 }
@@ -676,7 +766,8 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
         }
     }
 
-    let unix_dirs = guc_tables::vars::Unix_socket_directories.read();
+    let unix_dirs =
+        if crash_restart { None } else { guc_tables::vars::Unix_socket_directories.read() };
     if let Some(unix_dirs) = unix_dirs.filter(|s| !s.is_empty()) {
         let mut success = 0;
         // SplitDirectoriesString(rawstring, ',', &elemlist)
@@ -706,6 +797,7 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                     success += 1;
                     if success == 1 {
                         miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_SOCKET_DIR, socketdir)?;
+                        socket_dir_line.clone_from(socketdir);
                     }
                 }
                 Err(_) => {
@@ -734,12 +826,27 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
         miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_LISTEN_ADDR, "")?;
     }
 
+    #[cfg(not(any(target_family = "wasm", pgrust_sim)))]
+    {
+        let fds = with_pm(|pm| {
+            let mut fds = [-1i32; MAXLISTEN];
+            let n = pm.listen_sockets.len().min(MAXLISTEN);
+            fds[..n].copy_from_slice(&pm.listen_sockets[..n]);
+            (fds, n)
+        });
+        crate::supervisor::hand_off_listen_sockets(
+            &fds.0[..fds.1],
+            &[init_small::globals::DataDir().unwrap_or(""), &listen_line, &socket_dir_line],
+        );
+    }
+
     if !CreateOptsFile(argv) {
         ExitPostmaster(1);
     }
 
-    if let Some(pidfile) = guc_tables::vars::external_pid_file.read().filter(|s| !s.is_empty()) {
-        match std::fs::write(&pidfile, format!("{}\n", init_small::globals::MyProcPid())) {
+    if let Some(pidfile) = guc_tables::vars::external_pid_file.read() {
+        match std::fs::write(&pidfile, format!("{}
+", init_small::globals::launched_pid())) {
             Ok(()) => {
                 // wasm32: no unix mode bits on WASI; the chmod is a no-op
                 // (Ok(()) keeps the C control flow: only failures report).
@@ -750,22 +857,26 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
                 };
                 #[cfg(target_family = "wasm")]
                 let perm_result: std::io::Result<()> = Ok(());
-                if perm_result.is_err() {
-                    write_stderr(format!(
-                        "{PROGNAME}: could not change permissions of external PID file \"{pidfile}\"\n"
+                if let Err(e) = perm_result {
+                    write_stderr(external_pid_file_failure(
+                        progname,
+                        "could not change permissions of",
+                        &pidfile,
+                        &e,
                     ));
                 }
             }
-            Err(_) => {
-                write_stderr(format!(
-                    "{PROGNAME}: could not write external PID file \"{pidfile}\"\n"
-                ));
+            Err(e) => {
+                write_stderr(external_pid_file_failure(progname, "could not write", &pidfile, &e));
             }
         }
         ipc_seams::on_proc_exit::call(unlink_external_pid_file_cb, 0);
     }
 
-    fd::RemovePgTempFiles()?;
+    // After a crash C removes them only under remove_temp_files_after_crash.
+    if !crash_restart || guc_tables::vars::remove_temp_files_after_crash.read() {
+        fd::RemovePgTempFiles()?;
+    }
 
     autovacuum_seams::autovac_init::call();
 
@@ -783,7 +894,12 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     // pthread_is_threaded_np check: inverted by design — this postmaster IS
     // multithreaded (thread-model children).
 
-    set_pg_start_time(timestamp_seams::get_current_timestamp::call());
+    let start_time = match restart_config {
+        Some((t, _)) if restored => t,
+        _ => timestamp_seams::get_current_timestamp::call(),
+    };
+    set_pg_start_time(start_time);
+    crate::supervisor::publish_config(start_time);
 
     miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STARTING)?;
 
@@ -800,6 +916,11 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     pg_locale::freeze_global_locale();
 
     UpdatePMState(PMState::PM_STARTUP);
+    if crash_restart {
+        // postmaster.c keeps FatalError set from the crash until WAL redo
+        // starts: connections meanwhile get "in recovery mode".
+        with_pm(|pm| pm.fatal_error = true);
+    }
 
     crate::serverloop::maybe_adjust_io_workers();
 
@@ -822,6 +943,20 @@ pub fn PostmasterMain(argv: &[String]) -> PgResult<()> {
     let status = crate::serverloop::ServerLoop()?;
 
     ExitPostmaster(if status == types_core::STATUS_OK { 0 } else { 1 });
+}
+
+/// The previous generation's settings, which a crash restart keeps (C's
+/// postmaster never rereads its files for one). Ok(false) leaves the caller
+/// to read the files: no usable image, or no data_directory in it.
+fn restore_settings(image: &[u8]) -> PgResult<bool> {
+    if !guc::store::read_postmaster_gucs(image)? {
+        return Ok(false);
+    }
+    match guc::store::get_string("data_directory").flatten() {
+        Some(dd) => miscinit::SetDataDir(&dd)?,
+        None => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn types_dest_none() -> types_dest::CommandDest {
@@ -853,7 +988,7 @@ pub(crate) fn close_server_ports_cb(_code: i32, _arg: usize) {
             if unsafe { libc::close(fd) } != 0 {
                 let _ = elog::ereport(LOG)
                     .with_saved_errno(elog::errno::current_errno())
-                    .errmsg("could not close listen socket: %m")
+                    .errmsg(format!("could not close listen socket: {PCT_M}"))
                     .finish(loc(1431, "CloseServerPorts"));
             }
         }
@@ -905,7 +1040,7 @@ fn CreateOptsFile(argv: &[String]) -> bool {
         let _ = elog::ereport(LOG)
             .with_saved_errno(vfs::get_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not create file \"{OPTS_FILE}\": %m"))
+            .errmsg(format!("could not create file \"{OPTS_FILE}\": {PCT_M}"))
             .finish(loc(4072, "CreateOptsFile"));
         return false;
     }
@@ -938,9 +1073,30 @@ fn CreateOptsFile(argv: &[String]) -> bool {
         let _ = elog::ereport(LOG)
             .with_saved_errno(en)
             .errcode_for_file_access()
-            .errmsg(format!("could not write file \"{OPTS_FILE}\": %m"))
+            .errmsg(format!("could not write file \"{OPTS_FILE}\": {PCT_M}"))
             .finish(loc(4085, "CreateOptsFile"));
         return false;
     }
     true
+}
+
+/// postmaster.c:1316-1321: both external_pid_file failures end in ": %m".
+pub(crate) fn external_pid_file_failure(
+    progname: &str,
+    what: &str,
+    pidfile: &str,
+    e: &std::io::Error,
+) -> String {
+    format!(
+        "{progname}: {what} external PID file \"{pidfile}\": {}\n",
+        elog::errno::strerror(e.raw_os_error().unwrap_or(0))
+    )
+}
+
+// postmaster.c:814/993 puts(): write failures (EPIPE, ENOSPC) are ignored.
+fn put_config_value(val: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{val}");
+    let _ = out.flush();
 }

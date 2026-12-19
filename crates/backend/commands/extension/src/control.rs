@@ -2,7 +2,7 @@
 // path: owned std strings per the guc_file/pgtz precedent.
 use std::cell::RefCell;
 
-use elog::ereport;
+use elog::{ereport, PCT_M};
 use types_error::{
     PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INVALID_NAME,
     ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERRCODE_SYNTAX_ERROR,
@@ -144,11 +144,31 @@ fn absolute_search_path(path: &str) -> PgResult<String> {
 fn find_in_paths(basename: &str, paths: &[String]) -> PgResult<Option<String>> {
     for path in paths {
         let full = format!("{}/{basename}", absolute_search_path(path)?);
-        if std::fs::metadata(&full).is_ok() {
+        if pg_file_exists(std::path::Path::new(&full))? {
             return Ok(Some(full));
         }
     }
     Ok(None)
+}
+
+// pg_file_exists (fd.c:503-516): a directory is a miss; only ENOENT, ENOTDIR
+// and EACCES are misses, every other stat failure is an error.
+fn pg_file_exists(full: &std::path::Path) -> PgResult<bool> {
+    use std::io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
+    match std::fs::metadata(full) {
+        Ok(st) => Ok(!st.is_dir()),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory | PermissionDenied) => Ok(false),
+        Err(e) => {
+            let mut b = ereport(ERROR);
+            if let Some(errno) = e.raw_os_error() {
+                b = b.with_saved_errno(errno).errcode_for_file_access();
+            }
+            Err(b
+                .errmsg(format!("could not access file \"{}\": {PCT_M}", full.display()))
+                .into_error()
+                .into())
+        }
+    }
 }
 
 fn exists_in_paths(basename: &[u8], paths: &[String]) -> PgResult<bool> {
@@ -159,7 +179,7 @@ fn exists_in_paths(basename: &[u8], paths: &[String]) -> PgResult<bool> {
     for path in paths {
         let full = std::path::Path::new(&absolute_search_path(path)?)
             .join(std::ffi::OsStr::from_bytes(basename));
-        if std::fs::metadata(&full).is_ok() {
+        if pg_file_exists(&full)? {
             return Ok(true);
         }
     }
@@ -170,11 +190,14 @@ fn exists_in_paths(basename: &[u8], paths: &[String]) -> PgResult<bool> {
 #[inline(never)]
 // extension.c:668-674 on the name bytes: C's exact bytes go on the wire.
 fn extension_not_available(name: &[u8]) -> Box<PgError> {
-    let mut msg = b"extension \"".to_vec();
+    let mut msg = Vec::new();
+    let _ = msg.try_reserve(b"extension \"".len() + name.len() + b"\" is not available".len());
+    msg.extend_from_slice(b"extension \"");
     msg.extend_from_slice(name);
     msg.extend_from_slice(b"\" is not available");
     Box::new(
         PgError::error_raw_message(msg)
+            .with_location("extension.c", 673, "parse_extension_control_file")
             .with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED)
             .with_hint(
                 "The extension must first be installed on the system where PostgreSQL is running.",
@@ -251,7 +274,7 @@ fn parse_extension_control_file(
                 b = b.with_saved_errno(errno).errcode_for_file_access();
             }
             return Err(b
-                .errmsg(format!("could not open extension control file \"{filename}\": %m"))
+                .errmsg(format!("could not open extension control file \"{filename}\": {PCT_M}"))
                 .into_error()
                 .into());
         }
@@ -381,6 +404,17 @@ pub(crate) fn read_extension_control_file_bytes(extname: &[u8]) -> PgResult<Exte
 mod name_bytes_tests {
     use super::*;
 
+    #[test]
+    fn unavailable_test_modules_report_c_error_metadata() {
+        for name in [b"injection_points".as_slice(), b"test_custom_types".as_slice()] {
+            let e = extension_not_available(name);
+            let location = e.location().unwrap();
+            assert_eq!(location.filename.as_deref(), Some("extension.c"));
+            assert_eq!(location.lineno, 673);
+            assert_eq!(location.funcname.as_deref(), Some("parse_extension_control_file"));
+        }
+    }
+
     // pg_extension_update_paths('caf\xe9') in SQL_ASCII (extension.c:668-674).
     #[test]
     fn non_utf8_extension_name_is_c_not_available_or_the_carve() {
@@ -447,7 +481,7 @@ pub(crate) fn read_whole_file(filename: &str) -> PgResult<Vec<u8>> {
         if let Some(errno) = e.raw_os_error() {
             b = b.with_saved_errno(errno).errcode_for_file_access();
         }
-        b.errmsg(format!("could not stat file \"{filename}\": %m")).into_error()
+        b.errmsg(format!("could not stat file \"{filename}\": {PCT_M}")).into_error()
     })?;
     if meta.len() > MAX_ALLOC_SIZE - 1 {
         return Err(ereport(ERROR)
@@ -463,20 +497,20 @@ pub(crate) fn read_whole_file(filename: &str) -> PgResult<Vec<u8>> {
         if let Some(errno) = e.raw_os_error() {
             b = b.with_saved_errno(errno).errcode_for_file_access();
         }
-        b.errmsg(format!("could not open file \"{filename}\" for reading: %m"))
+        b.errmsg(format!("could not open file \"{filename}\" for reading: {PCT_M}"))
             .into_error()
     })?;
 
     // fread(buf, 1, bytes_to_read, file): a read-side failure (ferror) is
     // "could not read file", distinct from the open failure above.
     use std::io::Read;
-    let mut buf = Vec::with_capacity(bytes_to_read as usize + 1);
+    let mut buf = ::mcx::std_vec_with_capacity("commands", bytes_to_read as usize + 1)?;
     file.take(bytes_to_read).read_to_end(&mut buf).map_err(|e| {
         let mut b = ereport(ERROR);
         if let Some(errno) = e.raw_os_error() {
             b = b.with_saved_errno(errno).errcode_for_file_access();
         }
-        b.errmsg(format!("could not read file \"{filename}\": %m")).into_error()
+        b.errmsg(format!("could not read file \"{filename}\": {PCT_M}")).into_error()
     })?;
     Ok(buf)
 }
@@ -499,7 +533,7 @@ pub(crate) fn for_each_primary_control_name(
                     b = b.with_saved_errno(errno).errcode_for_file_access();
                 }
                 return Err(b
-                    .errmsg(format!("could not open directory \"{location}\": %m"))
+                    .errmsg(format!("could not open directory \"{location}\": {PCT_M}"))
                     .into_error()
                     .into());
             }
@@ -510,7 +544,7 @@ pub(crate) fn for_each_primary_control_name(
                 if let Some(errno) = e.raw_os_error() {
                     b = b.with_saved_errno(errno).errcode_for_file_access();
                 }
-                b.errmsg(format!("could not read directory \"{location}\": %m")).into_error()
+                b.errmsg(format!("could not read directory \"{location}\": {PCT_M}")).into_error()
             })?;
             let fname = de.file_name();
             let Some(fname) = fname.to_str() else { continue };
@@ -555,4 +589,31 @@ pub(crate) fn parse_control_in_dir(
     control.control_dir = Some(location.to_string());
     parse_extension_control_file(&mut control, None)?;
     Ok(control)
+}
+
+#[cfg(test)]
+mod pg_file_exists_tests {
+    use super::pg_file_exists;
+
+    // fd.c:503-516: a directory is a miss, ENOENT is a miss, ELOOP is an error.
+    #[test]
+    fn directories_miss_and_symlink_loops_error() {
+        let dir = std::env::temp_dir().join(format!("pgrust-ext-b94-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("x.control")).unwrap();
+        assert!(!pg_file_exists(&dir.join("x.control")).unwrap());
+        assert!(!pg_file_exists(&dir.join("absent.control")).unwrap());
+        std::fs::write(dir.join("y.control"), b"comment = 'y'\n").unwrap();
+        assert!(pg_file_exists(&dir.join("y.control")).unwrap());
+        std::os::unix::fs::symlink("loop.control", dir.join("loop.control")).unwrap();
+        let e = pg_file_exists(&dir.join("loop.control")).unwrap_err();
+        assert_eq!(
+            e.message(),
+            format!(
+                "could not access file \"{}\": Too many levels of symbolic links",
+                dir.join("loop.control").display()
+            )
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

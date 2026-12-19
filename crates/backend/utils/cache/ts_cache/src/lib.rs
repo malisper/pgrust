@@ -16,7 +16,7 @@ use mcx::{Mcx, MemoryContext, PgHashMap, PgVec};
 use ts_locale::dict_api::DictInitData;
 use ts_locale::DictSubState;
 use types_core::{InvalidOid, Oid};
-use types_error::{PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_UNDEFINED_OBJECT};
+use types_error::{PgError, PgResult, ERRCODE_UNDEFINED_OBJECT};
 use types_fmgr::{
     function_call1_coll_in, function_call4_coll_in, FmgrBuiltin, FmgrInfo,
     FunctionCallInfoBaseData as Fcinfo,
@@ -51,25 +51,33 @@ pub struct TSParserCacheEntry {
 pub struct TSDictionaryCacheEntry {
     pub dict_id: Oid,
     pub isvalid: Cell<bool>,
-    pub lexize_oid: Oid,
-    // Owns dict_data and everything the init method allocated: C's per-entry
-    // dictCtx, a child of CacheMemoryContext identified by the dictionary
-    // name (ts_cache.c:312-316), kept whether or not the template has an
-    // init method. Heap-pinned: Mcx handles into it live inside dict_data
-    // (PgVec allocators).
-    _dict_ctx: std::boxed::Box<MemoryContext>,
-    pub dict_data: usize,
-    dict_drop: Option<ts_locale::dict_api::DictDropFn>,
-    lexize: RefCell<FmgrInfo>,
+    state: RefCell<TSDictionaryState>,
 }
 
-impl Drop for TSDictionaryCacheEntry {
-    fn drop(&mut self) {
-        if let Some(f) = self.dict_drop {
-            // SAFETY: dict_data is the init method's state in _dict_ctx, which
-            // is still alive here (fields drop after this body).
+struct TSDictionaryState {
+    // Heap-pinned: dictionary state contains Mcx handles into this context.
+    ctx: Box<MemoryContext>,
+    dict_data: usize,
+    dict_drop: Option<ts_locale::dict_api::DictDropFn>,
+    lexize: Option<FmgrInfo>,
+}
+
+impl TSDictionaryState {
+    fn clear(&mut self) {
+        if let Some(f) = self.dict_drop.take() {
+            // SAFETY: dict_data belongs to the still-live context and is dropped once.
             unsafe { f(self.dict_data) }
         }
+        self.dict_data = 0;
+        self.lexize = None;
+        self.ctx.set_ident(None);
+        self.ctx.reset();
+    }
+}
+
+impl Drop for TSDictionaryState {
+    fn drop(&mut self) {
+        self.clear();
     }
 }
 
@@ -86,12 +94,20 @@ impl TSDictionaryCacheEntry {
             Some(s) => s as *mut DictSubState as usize,
             None => 0,
         };
-        let mut lexize = self.lexize.borrow_mut();
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| cache_lookup_failed("dictionary", self.dict_id))?;
+        let dict_data = state.dict_data;
+        let lexize = state
+            .lexize
+            .as_mut()
+            .ok_or_else(|| cache_lookup_failed("dictionary", self.dict_id))?;
         let d = function_call4_coll_in(
-            &mut lexize,
+            lexize,
             InvalidOid,
             result_mcx,
-            Datum::from_usize(self.dict_data),
+            Datum::from_usize(dict_data),
             Datum::from_usize(token.as_ptr() as usize),
             Datum::from_i32(token.len() as i32),
             Datum::from_usize(dstate_word),
@@ -290,45 +306,63 @@ pub fn lookup_ts_dictionary_cache(dictId: Oid) -> PgResult<Rc<TSDictionaryCacheE
         return Ok(hit);
     }
 
-    // C ts_cache.c:312-316: AllocSetContextCreate(CacheMemoryContext,
-    // "TS dictionary") + MemoryContextCopyAndSetIdentifier(dictname).
-    let root = with_state(|st| st.root);
-    let ctx = std::boxed::Box::new(root.new_child("TS dictionary"));
-    let (template_oid, init_oid, lexize_oid, dict_data);
+    let lookup_ctx = MemoryContext::new("TS dictionary lookup");
+    let dict = syscache_seams::lookup_pg_ts_dict_shape::call(lookup_ctx.mcx(), dictId)?
+        .ok_or_else(|| cache_lookup_failed("dictionary", dictId))?;
+    let template_oid = dict.dicttemplate;
+    if template_oid == InvalidOid {
+        return Err(
+            PgError::error(format!("text search dictionary {dictId} has no template")).into(),
+        );
+    }
+    let tmpl = syscache_seams::lookup_pg_ts_template_shape::call(template_oid)?
+        .ok_or_else(|| cache_lookup_failed("template", template_oid))?;
+    let init_oid = tmpl.tmplinit;
+    let lexize_oid = tmpl.tmpllexize;
+    if lexize_oid == InvalidOid {
+        // C ts_cache.c:279 formats template->tmpllexize (InvalidOid here).
+        return Err(PgError::error(format!(
+            "text search template {lexize_oid} has no lexize method"
+        ))
+        .into());
+    }
+
+    let entry = with_state(|st| {
+        Rc::clone(st.dicts.entry(dictId).or_insert_with(|| {
+            Rc::new(TSDictionaryCacheEntry {
+                dict_id: dictId,
+                isvalid: Cell::new(false),
+                state: RefCell::new(TSDictionaryState {
+                    ctx: Box::new(st.root.new_child_wholesale("TS dictionary")),
+                    dict_data: 0,
+                    dict_drop: None,
+                    lexize: None,
+                }),
+            })
+        }))
+    });
+    let mut state = entry
+        .state
+        .try_borrow_mut()
+        .map_err(|_| cache_lookup_failed("dictionary", dictId))?;
+    state.clear();
+    let ctx = &state.ctx;
+    let dict_data;
     let mut dict_drop = None;
     {
-        // SAFETY: 'static stands for "as long as the Box in _dict_ctx lives";
-        // the box pins the context address across the move into the entry.
-        let dmcx: Mcx<'static> = unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(ctx.mcx()) };
-        let dict = syscache_seams::lookup_pg_ts_dict_shape::call(dmcx, dictId)?
-            .ok_or_else(|| cache_lookup_failed("dictionary", dictId))?;
-        template_oid = dict.dicttemplate;
-        if template_oid == InvalidOid {
-            return Err(PgError::error(format!(
-                "text search dictionary {dictId} has no template"
-            ))
-            .into());
-        }
-        let tmpl = syscache_seams::lookup_pg_ts_template_shape::call(template_oid)?
-            .ok_or_else(|| cache_lookup_failed("template", template_oid))?;
-        init_oid = tmpl.tmplinit;
-        lexize_oid = tmpl.tmpllexize;
-        if lexize_oid == InvalidOid {
-            // C ts_cache.c:279 formats template->tmpllexize (InvalidOid here).
-            return Err(PgError::error(format!(
-                "text search template {lexize_oid} has no lexize method"
-            ))
-            .into());
-        }
-
+        // SAFETY: the context is pinned and outlives its dictionary state;
+        // clear drops that state before resetting the context.
+        let dmcx: Mcx<'static> =
+            unsafe { core::mem::transmute::<Mcx<'_>, Mcx<'static>>(ctx.mcx()) };
         ctx.set_ident(Some(&*String::from_utf8_lossy(dict.dictname.name_str())));
 
         dict_data = if init_oid != InvalidOid {
-            let mut dict_options: PgVec<'_, (PgVec<'_, u8>, PgVec<'_, u8>)> = PgVec::new_in(dmcx);
+            let mut dict_options: PgVec<'_, (PgVec<'_, u8>, Option<PgVec<'_, u8>>)> =
+                PgVec::new_in(dmcx);
             let mut int_options: PgVec<'_, Option<i64>> = PgVec::new_in(dmcx);
             if let Some(opt) = dict.dictinitoption {
                 for item in deserialize_deflist(dmcx, &opt)? {
-                    dict_options.push((item.name, item.value));
+                    dict_options.push((item.name, Some(item.value)));
                     int_options.push(item.int_value);
                 }
             }
@@ -348,17 +382,12 @@ pub fn lookup_ts_dictionary_cache(dictId: Oid) -> PgResult<Rc<TSDictionaryCacheE
         };
     }
 
-    let entry = Rc::new(TSDictionaryCacheEntry {
-        dict_id: dictId,
-        isvalid: Cell::new(true),
-        lexize_oid,
-        _dict_ctx: ctx,
-        dict_data,
-        dict_drop,
-        lexize: RefCell::new(fmgr_seams::fmgr_info::call(lexize_oid)?),
-    });
+    state.dict_data = dict_data;
+    state.dict_drop = dict_drop;
+    state.lexize = Some(fmgr_seams::fmgr_info::call(lexize_oid)?);
+    drop(state);
+    entry.isvalid.set(true);
     with_state(|st| {
-        st.dicts.insert(dictId, Rc::clone(&entry));
         st.last_dict = Some(Rc::clone(&entry));
     });
     Ok(entry)
@@ -468,88 +497,15 @@ pub fn lookup_ts_config_cache(cfgId: Oid) -> PgResult<Rc<TSConfigCacheEntry>> {
     Ok(entry)
 }
 
-// DeconstructQualifiedName (namespace.c).
-fn deconstruct_qualified_name<'a>(names: &[&'a str]) -> PgResult<(Option<&'a str>, &'a str)> {
-    match names {
-        [objname] => Ok((None, objname)),
-        [schemaname, objname] => Ok((Some(schemaname), objname)),
-        [catalogname, schemaname, objname] => {
-            let dbname =
-                dbcommands_seams::get_database_name::call(init_small::globals::MyDatabaseId())?;
-            if dbname.as_deref() != Some(*catalogname) {
-                return Err(PgError::error(format!(
-                    "cross-database references are not implemented: {}",
-                    names.join(".")
-                ))
-                .with_sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED)
-                .into());
-            }
-            Ok((Some(schemaname), objname))
-        }
-        _ => Err(PgError::error(format!(
-            "improper qualified name (too many dotted names): {}",
-            names.join(".")
-        ))
-        .with_sqlstate(types_error::ERRCODE_SYNTAX_ERROR)
-        .into()),
-    }
-}
-
-// get_ts_config_oid / get_ts_dict_oid (C home: namespace.c) — hosted here
-// until a namespace tsearch arm exists; the search-path walk skips the temp
-// namespace like C.
-fn ts_name_lookup(
-    names: &[&str],
-    missing_ok: bool,
-    by_name: fn(&str, Oid) -> PgResult<Oid>,
-    kind: &str,
-) -> PgResult<Oid> {
-    let (schemaname, name) = deconstruct_qualified_name(names)?;
-    let mut result = InvalidOid;
-    if let Some(schemaname) = schemaname {
-        let namespace_id = namespace_seams::lookup_explicit_namespace::call(schemaname, missing_ok)?;
-        if namespace_id != InvalidOid {
-            result = by_name(name, namespace_id)?;
-        }
-    } else {
-        let scratch = MemoryContext::new("ts_name_lookup");
-        for namespace_id in namespace_seams::fetch_search_path::call(scratch.mcx(), true)?.iter() {
-            if namespace_seams::is_temp_namespace::call(*namespace_id) {
-                continue;
-            }
-            result = by_name(name, *namespace_id)?;
-            if result != InvalidOid {
-                break;
-            }
-        }
-    }
-    if result == InvalidOid && !missing_ok {
-        return Err(PgError::error(format!(
-            "text search {kind} \"{}\" does not exist",
-            names.join(".")
-        ))
-        .with_sqlstate(ERRCODE_UNDEFINED_OBJECT)
-        .into());
-    }
-    Ok(result)
-}
-
+// get_ts_config_oid / get_ts_dict_oid live in catalog_namespace (C home:
+// namespace.c); they walk the active search path without creating the
+// temporary namespace, unlike fetch_search_path.
 pub fn get_ts_config_oid(names: &[&str], missing_ok: bool) -> PgResult<Oid> {
-    ts_name_lookup(
-        names,
-        missing_ok,
-        |n, nsp| syscache_seams::lookup_pg_ts_config_oid_by_name::call(n, nsp),
-        "configuration",
-    )
+    namespace_seams::get_ts_config_oid::call(names, missing_ok)
 }
 
 pub fn get_ts_dict_oid(names: &[&str], missing_ok: bool) -> PgResult<Oid> {
-    ts_name_lookup(
-        names,
-        missing_ok,
-        |n, nsp| syscache_seams::lookup_pg_ts_dict_oid_by_name::call(n, nsp),
-        "dictionary",
-    )
+    namespace_seams::get_ts_dict_oid::call(names, missing_ok)
 }
 
 pub fn getTSCurrentConfig(emitError: bool) -> PgResult<Oid> {

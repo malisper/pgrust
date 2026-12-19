@@ -84,7 +84,8 @@ fn fmt_0d(width: usize, val: i64) -> String {
     let sign_len = if neg { 1 } else { 0 };
     let cur = digits.len() + sign_len;
     let pad = width.saturating_sub(cur);
-    let mut out = String::with_capacity(width.max(cur));
+    let mut out = String::new();
+    let _ = out.try_reserve(width.max(cur));
     if neg {
         out.push('-');
     }
@@ -148,7 +149,7 @@ fn tz_format_value_too_long() -> Box<PgError> {
 
 fn apply_thth(out: &mut Vec<u8>, start: usize, suffix: u8) -> PgResult<()> {
     if s_thth(suffix) {
-        let num = out[start..].to_vec();
+        let num = ::mcx::std_vec_from_slice("adt", &out[start..])?;
         let th = get_th(&num, s_th_type(suffix))?;
         pg_append(out, th.as_bytes());
     }

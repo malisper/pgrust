@@ -24,6 +24,7 @@ fn log_parser_stats() -> bool {
 fn log_planner_stats() -> bool {
     guc_tables::backing::log_planner_stats()
 }
+
 fn log_statement_stats() -> bool {
     guc_tables::backing::log_statement_stats()
 }
@@ -348,7 +349,7 @@ fn memctx_dump() -> PgResult<()> {
 
     // Wave-4 floor census: allocator-committed bytes (process-wide) beside
     // phys_footprint separates mimalloc retention from stacks/VM regions.
-    if let Some(a) = memwatchdog::read_allocator_stats() {
+    if let Some(a) = memruntime::read_allocator_stats() {
         say(format!(
             "memctx: allocator current_rss={} current_commit={} (process-wide)",
             a.current_rss, a.current_commit
@@ -376,6 +377,10 @@ fn watchdog_test_hog(mb: usize) {
         None => {
             let ctx: &'static ::mcx::MemoryContext = ::mcx::session_root("WatchdogTestHog");
             c.set(Some(ctx));
+            // D4682: the teardown retires this root; clear the slot first so a reused thread starts empty
+            ::mcx::register_session_cleanup(Box::new(|| {
+                let _ = HOG_CTX.try_with(|c| c.set(None));
+            }));
             ctx
         }
     });
@@ -383,6 +388,23 @@ fn watchdog_test_hog(mb: usize) {
         let v: PgVec<'_, u8> = ::mcx::vec_from_elem_in(ctx.mcx(), 0xA5u8, 1 << 20);
         let _ = v.leak();
     }
+}
+
+const HEAP_HOG_CHUNK: usize = 1 << 20;
+
+// A negative pgrust.memory_watchdog_test_hog: grow that many MB outside every
+// memory context (plain heap, which the governor cannot refuse), one MB at a
+// time with interrupt checks, freed when the statement ends or fails — the
+// shape only the watchdog's victim cancel stops.
+#[cold]
+#[inline(never)]
+fn watchdog_test_heap_hog(mb: usize) -> PgResult<()> {
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..mb {
+        held.push(vec![0xA5u8; HEAP_HOG_CHUNK]);
+        check_for_interrupts()?;
+    }
+    Ok(())
 }
 
 // `pgrust: admission stats` — one NOTICE with the D1 gate and D6 queue
@@ -401,7 +423,12 @@ fn admission_stats_command() -> PgResult<()> {
     tcop_dest::NullCommand(elog::config::where_to_send_output())
 }
 
-pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgResult<()> {
+// D4563: the 'pgrust: ' debug commands (crash-test injection, admission stats, the memory census), out of line and cold:
+// exec_simple_query carried all of them inlined (memctx_dump alone 1.3 KB) though no ordinary statement runs them. Ok(true)
+// = a command ran and its result is the statement's; Ok(false) = not a command, the statement goes on as before.
+#[cold]
+#[inline(never)]
+fn pgrust_debug_command(query_string: &str) -> PgResult<bool> {
     // Crash-restart test injection: PANIC-class fault on demand, env-gated so
     // the surface is inert in production (notes/crash-restart-design.md).
     if query_string == "pgrust: inject panic"
@@ -422,9 +449,19 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     // SIGQUIT/SIGKILL'd. TAP crash tests kill by OS pid; thread-model vpids
     // aren't OS-signalable, so the recovery rig routes pg_ctl kill here
     // (notes/crash-tap-kill-design.md). Env-gated: inert in production.
-    if let Some(args) = query_string.strip_prefix("pgrust: crash backend ") {
-        if std::env::var_os("PGRUST_CRASH_TEST").is_some() {
-            return crash_backend_injection(args);
+    if query_string.starts_with("pgrust: crash ") && std::env::var_os("PGRUST_CRASH_TEST").is_some() {
+        if let Some(args) = query_string.strip_prefix("pgrust: crash backend ") {
+            return crash_backend_injection(args).map(|()| true);
+        }
+        if query_string == "pgrust: crash park insert" {
+            if !superuser_seams::superuser::call()? {
+                return Err(ereport(ERROR)
+                    .errmsg("crash-park injection requires superuser")
+                    .into_error()
+                    .into());
+            }
+            init_small::globals::set_crash_test_park_pid(init_small::globals::MyProcPid());
+            return tcop_dest::NullCommand(elog::config::where_to_send_output()).map(|()| true);
         }
     }
 
@@ -432,20 +469,335 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     // counter dump over the pgrust: debug command channel. Deliberately
     // ahead of the admission gate below — the diagnostic must not queue.
     if query_string == "pgrust: admission stats" {
-        return admission_stats_command();
+        return admission_stats_command().map(|()| true);
     }
     // D3.0 memory-census probe: dump this backend's memory estate (contexts
     // + cache entry counts) as NOTICEs. Superuser-gated, read-only.
     // (psql sends "stmt;" — accept an optional trailing semicolon.)
     if query_string.trim().trim_end_matches(';').trim_end() == "pgrust: memctx" {
-        return memctx_dump();
+        return memctx_dump().map(|()| true);
+    }
+    Ok(false)
+}
+
+// D4563: log_statement's 'statement: ...' line, out of line and cold (exec_simple_query's caller tests check_log_statement).
+#[cold]
+#[inline(never)]
+fn log_statement_line(parsetree_list: &[RawStmt<'_>], query_string: &str) -> PgResult<()> {
+    let mut rep = ereport(LOG)
+        .errmsg(format!("statement: {query_string}"))
+        .errhidestmt(true);
+    if let Some(detail) = errdetail_execute(parsetree_list)? {
+        rep = rep.errdetail(detail);
+    }
+    rep.finish(loc(1069, "exec_simple_query"))
+}
+
+// D4563: log_duration's line (check_log_duration's 1 = duration only, 2 = with the statement), out of line and cold.
+#[cold]
+#[inline(never)]
+fn log_duration_line(kind: i32, msec_str: &str, parsetree_list: &[RawStmt<'_>], query_string: &str) -> PgResult<()> {
+    if kind == 1 {
+        return ereport(LOG)
+            .errmsg(format!("duration: {msec_str} ms"))
+            .errhidestmt(true)
+            .finish(loc(1362, "exec_simple_query"));
+    }
+    let mut rep = ereport(LOG)
+        .errmsg(format!("duration: {msec_str} ms  statement: {query_string}"))
+        .errhidestmt(true);
+    if let Some(detail) = errdetail_execute(parsetree_list)? {
+        rep = rep.errdetail(detail);
+    }
+    rep.finish(loc(1367, "exec_simple_query"))
+}
+
+/// Re-plan and retry (v0.4, FALLBACK-OPTIONS.md option (d), approved 2026-10-19): the planner settings each retry plans
+/// under, in order: `(defaults, settings)`, `defaults` first resetting every plan-method switch the statement's session
+/// may have turned off (`REPLAN_DEFAULTS`). Each one steers the planner away from one node family (or two) whose shapes
+/// Gravity's lowering may refuse (a Material or Memoize over a rescanned inner, a join method's drain or nest form, a
+/// parallel plan); the settings are planner costs only, so the plan's answer is the statement's whichever is chosen.
+const REPLAN_SETTINGS: &[(bool, &[(&str, &str)])] = &[
+    (false, &[("enable_material", "off")]),
+    (false, &[("enable_memoize", "off")]),
+    (false, &[("enable_hashjoin", "off")]),
+    (false, &[("enable_mergejoin", "off")]),
+    (false, &[("enable_nestloop", "off")]),
+    (false, &[("enable_hashagg", "off")]),
+    (false, &[("max_parallel_workers_per_gather", "0")]),
+    (false, &[("enable_material", "off"), ("enable_memoize", "off")]),
+    (false, &[("enable_indexscan", "off"), ("enable_indexonlyscan", "off"), ("enable_bitmapscan", "off")]),
+    (true, &[]),
+    (true, &[("enable_hashagg", "off")]),
+    (true, &[("enable_material", "off"), ("enable_memoize", "off")]),
+    (true, &[("enable_nestloop", "off")]),
+];
+
+/// The plan-method switches a `defaults` retry turns back on (a session's `SET enable_hashjoin = off` included).
+const REPLAN_DEFAULTS: &[&str] = &[
+    "enable_seqscan",
+    "enable_indexscan",
+    "enable_indexonlyscan",
+    "enable_bitmapscan",
+    "enable_tidscan",
+    "enable_sort",
+    "enable_incremental_sort",
+    "enable_hashagg",
+    "enable_material",
+    "enable_memoize",
+    "enable_nestloop",
+    "enable_mergejoin",
+    "enable_hashjoin",
+];
+
+/// The first OID of a user-made object (FirstNormalObjectId): a function, operator or domain at or past it is user code.
+const FIRST_NORMAL_OBJECT_ID: u32 = 16384;
+/// count(*) and count(any): the aggregates whose answer is the same whatever order their rows arrive in.
+const F_COUNT_STAR: u32 = 2803;
+const F_COUNT_ANY: u32 = 2147;
+
+/// Re-plan and retry: a statement whose answer may depend on the plan that runs it, so another plan could answer what
+/// PostgreSQL's plan would not, in the statement or any subquery:
+/// - user code: a function, a domain, or an operator that is user-made or belongs to a user-made operator family (the
+///   family's support functions are what a Sort, a hash or merge join, a group or an index walk calls), or a relation
+///   with an index of a user-made operator class (a plan may walk it): their notices, side effects and errors follow the
+///   calls the plan makes;
+/// - an aggregate other than count (array_agg, string_agg, float sums and the like read their rows' order), a window
+///   function, an ARRAY(subquery) or a DISTINCT ON whose subquery has no ORDER BY, or a LIMIT / OFFSET with no ORDER BY
+///   (which rows it keeps, and in which order, is the plan's).
+struct PlanDependent;
+
+/// Operator `opno` is user-made, or a member of a user-made operator family.
+fn user_operator(opno: u32) -> PgResult<bool> {
+    let mut user = opno >= FIRST_NORMAL_OBJECT_ID;
+    lsyscache::with_amop_members(opno, |m| user |= m.amopfamily >= FIRST_NORMAL_OBJECT_ID)?;
+    Ok(user)
+}
+
+/// Relation `relid` has an index with a user-made operator class on a key column.
+fn user_index(relid: u32) -> PgResult<bool> {
+    let scratch = ::mcx::MemoryContext::new("replan index check");
+    for index in relcache::RelationGetIndexList(scratch.mcx(), relid)?.iter() {
+        let Some(ix) = syscache_seams::lookup_pg_index_ls_shape::call(*index)? else { continue };
+        for col in 0..ix.indnkeyatts.max(0) as i32 {
+            if syscache_seams::pg_index_indclass_element::call(*index, col)?.is_some_and(|c| c >= FIRST_NORMAL_OBJECT_ID) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+impl<'mcx> nodes_core::NodeWalker<'mcx> for PlanDependent {
+    fn visit(&mut self, node: Node<'mcx>) -> PgResult<bool> {
+        if nodes_core::check_functions_in_node(node, &mut |f| Ok(f >= FIRST_NORMAL_OBJECT_ID))? {
+            return Ok(true);
+        }
+        let dependent = match node.node_tag() {
+            NodeTag::T_Aggref => !matches!(node.as_aggref().map(|a| a.aggfnoid), Some(F_COUNT_STAR | F_COUNT_ANY)),
+            NodeTag::T_WindowFunc => true,
+            NodeTag::T_CoerceToDomain => node.as_coerce_to_domain().is_some_and(|c| c.resulttype >= FIRST_NORMAL_OBJECT_ID),
+            NodeTag::T_OpExpr => user_operator(node.as_op_expr().expect("T_OpExpr").opno)?,
+            NodeTag::T_DistinctExpr => user_operator(node.as_distinct_expr().expect("T_DistinctExpr").opno)?,
+            NodeTag::T_NullIfExpr => user_operator(node.as_null_if_expr().expect("T_NullIfExpr").opno)?,
+            NodeTag::T_ScalarArrayOpExpr => user_operator(node.as_scalar_array_op_expr().expect("T_ScalarArrayOpExpr").opno)?,
+            NodeTag::T_RowCompareExpr => {
+                let r = node.as_row_compare_expr().expect("T_RowCompareExpr");
+                r.opfamilies.iter().any(|f| f >= FIRST_NORMAL_OBJECT_ID) || r.opnos.iter().try_fold(false, |u, o| Ok::<_, Box<types_error::PgError>>(u || user_operator(o)?))?
+            }
+            NodeTag::T_SubLink => node.as_sub_link().is_some_and(|s| {
+                s.subLinkType == types_nodes::primnodes::SubLinkType::ARRAY_SUBLINK
+                    && s.subselect.as_query().is_some_and(|q| q.sortClause.is_nil())
+            }),
+            _ => false,
+        };
+        if dependent {
+            return Ok(true);
+        }
+        match node.node_tag() {
+            NodeTag::T_Query => self.visit_query_ref(node.as_query().expect("T_Query")),
+            _ => nodes_core::expression_tree_walker(node, self),
+        }
+    }
+
+    fn visit_query_ref(&mut self, q: &'mcx Query<'mcx>) -> PgResult<bool> {
+        let cut = q.limitCount.is_some() || q.limitOffset.is_some();
+        if q.hasWindowFuncs || ((cut || q.hasDistinctOn) && q.sortClause.is_nil()) {
+            return Ok(true);
+        }
+        for l in [&q.sortClause, &q.groupClause, &q.distinctClause] {
+            for c in l.iter().filter_map(|n| n.as_sort_group_clause()) {
+                if user_operator(c.sortop)? || user_operator(c.eqop)? {
+                    return Ok(true);
+                }
+            }
+        }
+        for rte in q.rtable.iter().filter_map(|n| n.as_range_tbl_entry()) {
+            if rte.rtekind == types_nodes::parsenodes::RTEKind::RTE_RELATION && user_index(rte.relid)? {
+                return Ok(true);
+            }
+        }
+        nodes_core::query_tree_walker(q, self, 0)
+    }
+}
+
+/// Re-plan and retry: query `q` sends at most one row whatever plan runs it: a plain aggregate (no GROUP BY, grouping
+/// sets, set-returning target or set operation), so no plan choice orders its rows.
+fn one_row(q: &Query<'_>) -> bool {
+    q.hasAggs && q.groupClause.is_nil() && q.groupingSets.is_nil() && !q.hasTargetSRFs && q.setOperations.is_none()
+}
+
+/// Re-plan and retry: plan `p` is one the road may plan again (a plain SELECT: no row lock, no data-modifying WITH), with
+/// Gravity's seams installed.
+fn replan_eligible(p: &PlannedStmt<'_>) -> bool {
+    p.commandType == CmdType::CMD_SELECT
+        && !p.hasModifyingCTE
+        && p.rowMarks.is_nil()
+        && gravity_entry_seams::replan_arm::is_installed()
+        && gravity_entry_seams::replan_end::is_installed()
+        && gravity_entry_seams::simple_refused_at_admission::is_installed()
+}
+
+/// Re-plan and retry: statement `idx` of `query_string`, whose plan Gravity refused at its admission (nothing
+/// ran, nothing reached the client: `first` is that refusal), is planned again under each of `REPLAN_SETTINGS` in turn
+/// and the first plan Gravity admits runs. Only a read-only statement whose answer does not depend on its plan takes
+/// this road: a plain SELECT (no row lock, no data-modifying WITH) that sends at most one row (`one_row`), calls no
+/// VOLATILE function and holds nothing `PlanDependent` names; any other, a statement no setting gets admitted, or one whose other plan raises at run time,
+/// ends in `first`. The statement is parsed and analyzed again from its text (parse
+/// analysis scribbles on its raw tree, and the planner on its Query), under the statement's own snapshot rules; the
+/// settings hold only while it plans (a GUC nest level, rolled back before the run).
+fn replan_refused<'mcx>(
+    mcx: Mcx<'mcx>,
+    query_string: &str,
+    idx: usize,
+    receiver: &mut tcop_dest::DestReceiver<'_>,
+    first: Box<types_error::PgError>,
+) -> PgResult<Option<QueryCompletion>> {
+    for &(defaults, settings) in REPLAN_SETTINGS {
+        let plan = match replan_under(mcx, query_string, idx, defaults, settings) {
+            Ok(Some(plan)) => plan,
+            // a statement the road does not take (its text no longer one read-only statement), or a planning error the first
+            // plan did not meet: the first refusal is the statement's
+            Ok(None) | Err(_) => break,
+        };
+        gravity_entry_seams::replan_arm::call();
+        match gravity_entry_seams::simple::call(&plan, receiver) {
+            Err(_) if gravity_entry_seams::simple_refused_at_admission::call() => continue,
+            // not offered to Gravity after all (the portal's road would run the first plan), or another plan's run raised: an
+            // error PostgreSQL's plan may not meet (or may meet elsewhere), so the first refusal is the statement's
+            Ok(None) | Err(_) => break,
+            r => {
+                // another plan was served: the first plan's refusal line goes
+                gravity_entry_seams::replan_end::call(true);
+                if gravity_entry_seams::note_replanned::is_installed() {
+                    let mut named: Vec<String> = settings.iter().map(|(n, v)| format!("{n}={v}")).collect(); // alloc: Cold
+                    if defaults {
+                        named.insert(0, "plan methods at their defaults".to_string()); // alloc: Cold
+                    }
+                    gravity_entry_seams::note_replanned::call(&named.join(" "));
+                }
+                return r;
+            }
+        }
+    }
+    gravity_entry_seams::replan_end::call(false);
+    Err(first)
+}
+
+/// Re-plan and retry: statement `idx` of `query_string` parsed, analyzed, rewritten and planned under `settings` (after
+/// `REPLAN_DEFAULTS` back on when `defaults`); `None`
+/// when it is no longer one read-only SELECT that calls no VOLATILE function.
+fn replan_under<'mcx>(
+    mcx: Mcx<'mcx>,
+    query_string: &str,
+    idx: usize,
+    defaults: bool,
+    settings: &[(&str, &str)],
+) -> PgResult<Option<PlannedStmt<'mcx>>> {
+    let raw = pg_parse_query(mcx, query_string)?;
+    let Some(parsetree) = raw.get(idx) else { return Ok(None) };
+    let snapshot_set = if analyze_seams::analyze_requires_snapshot::call(parsetree) {
+        let snap = snapmgr::GetTransactionSnapshot()?;
+        snapmgr::PushActiveSnapshot(&snap)?;
+        true
+    } else {
+        false
+    };
+    let nest = guc::NewGUCNestLevel();
+    let planned = (|| -> PgResult<Option<PlannedStmt<'mcx>>> {
+        let on = REPLAN_DEFAULTS.iter().filter(|_| defaults).map(|&n| (n, "on"));
+        for (name, value) in on.chain(settings.iter().copied()) {
+            guc::set_config_option(
+                name,
+                Some(value),
+                types_guc::PGC_USERSET,
+                types_guc::PGC_S_SESSION,
+                guc::GUC_ACTION_SAVE,
+                true,
+                ERROR,
+                false,
+            )?;
+        }
+        let queries = pg_analyze_and_rewrite_fixedparams(mcx, parsetree, query_string, &[], QueryEnvHandle::NULL)?;
+        if queries.len() != 1 {
+            return Ok(None);
+        }
+        let query = queries.into_iter().next().expect("one query");
+        if query.commandType != CmdType::CMD_SELECT || query.utilityStmt.is_some() || query.hasModifyingCTE || !query.rowMarks.is_nil() {
+            return Ok(None);
+        }
+        // the order of the rows sent is the plan's (a hash join and a merge join emit one result in two orders; an ORDER
+        // BY's ties keep their input order, and equal keys may differ in bytes: numeric 1.0 and 1.00): only a statement
+        // that sends at most one row, a plain aggregate's (`PlanDependent` leaves count only), sends PostgreSQL's bytes
+        // whatever plan runs it
+        if !one_row(&query) {
+            return Ok(None);
+        }
+        let node = Node::mk(mcx, query)?;
+        if clauses::contain_volatile_functions(node)? || nodes_core::NodeWalker::visit(&mut PlanDependent, node)? {
+            return Ok(None);
+        }
+        // SAFETY: a fresh node; this call holds its only access.
+        let query: Query<'mcx> = unsafe { node.with_mut::<Query, _>(core::mem::take) }.expect("the analyzed query");
+        let mut one = PgVec::new_in(mcx);
+        one.try_reserve_exact(1).map_err(|_| mcx.oom(1))?;
+        one.push(query);
+        let plans = pg_plan_queries(mcx, one, query_string, CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL)?;
+        Ok(plans.into_iter().next())
+    })();
+    guc::AtEOXact_GUC(false, nest);
+    if snapshot_set {
+        snapmgr::PopActiveSnapshot()?;
+    }
+    planned
+}
+
+// D4563: a statement Gravity failed leaves C's FAILED unnamed portal (its query defined) to the transaction's cleanup: an
+// Execute of "" in the aborted block finds it and raises 25P02, never 34000 or an empty query. Out of line and cold.
+#[cold]
+#[inline(never)]
+fn leave_failed_unnamed_portal(query_string: &str, command_tag: CommandTag) {
+    if let Ok(failed) = portalmem::CreatePortal("", true, true) {
+        failed.borrow_mut().visible = false;
+        let _ = portalmem::PortalDefineQuery(&failed, None, query_string, command_tag, types_portal::StmtListHandle::NULL, CachedPlanHandle::NULL)
+            .and_then(|()| portalmem::MarkPortalFailed(&failed));
+    }
+}
+
+pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgResult<()> {
+    // D4481: the 'pgrust: ' debug commands below sit behind one prefix test, so an ordinary query no longer pays their
+    // checks (a trim pass over its whole text among them). Every command's text starts with the prefix (after the
+    // leading whitespace the memctx check trims), so the gate changes no answer.
+    if query_string.trim_start().starts_with("pgrust: ") && pgrust_debug_command(query_string)? {
+        return Ok(());
     }
 
     // GL-MEMWATCH-1 test instrumentation (developer GUC, default 0 = one
     // TLS load + branch): each simple query leaks N MB into a named
     // session-lifetime context — the memory watchdog e2e's deliberate hog.
-    if guc_tables::backing::pgrust_memory_watchdog_test_hog() > 0 {
-        watchdog_test_hog(guc_tables::backing::pgrust_memory_watchdog_test_hog() as usize);
+    let hog = guc_tables::backing::pgrust_memory_watchdog_test_hog();
+    if hog > 0 {
+        watchdog_test_hog(hog as usize);
     }
 
     // C: `debug_query_string = query_string;` (exec_simple_query top); the
@@ -461,6 +813,9 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
         backend_status_seams::BackendState::STATE_RUNNING,
         Some(query_string),
     );
+    if hog < 0 {
+        watchdog_test_heap_hog(hog.unsigned_abs() as usize)?;
+    }
 
     // D1 max_active_queries gate (docs/design/connection-scaling.md §D1):
     // acquired for the whole message scope, AFTER activity reporting (so a
@@ -468,7 +823,18 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     // event in pg_stat_activity) but BEFORE the transaction starts, any
     // snapshot is taken, or any lock acquired; the guard's drop releases
     // on every exit path (Ok, Err unwind, panic).
-    let _admission = crate::admission::acquire_for_statement()?;
+    let _admission = crate::admission::acquire_for_statement(|| {
+        let bytes = query_string.as_bytes();
+        let mentions = bytes.windows(8).any(|w| w.eq_ignore_ascii_case(b"prepared"));
+        mentions
+            && pg_parse_query(mcx, query_string).is_ok_and(|list| {
+                list.iter().any(|raw| {
+                    raw.stmt.is_some_and(|stmt| {
+                        crate::admission::finishes_prepared(utility_seams::create_command_tag::call(stmt))
+                    })
+                })
+            })
+    })?;
 
     if save_log_statement_stats {
         ResetUsage();
@@ -484,13 +850,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     crate::stmt_trace::probe("q.parse");
 
     if check_log_statement(&parsetree_list)? {
-        let mut rep = ereport(LOG)
-            .errmsg(format!("statement: {query_string}"))
-            .errhidestmt(true);
-        if let Some(detail) = errdetail_execute(&parsetree_list)? {
-            rep = rep.errdetail(detail);
-        }
-        rep.finish(loc(1069, "exec_simple_query"))?;
+        log_statement_line(&parsetree_list, query_string)?;
         was_logged = true;
     }
 
@@ -538,7 +898,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
         // MessageContext's reset, which runs after error recovery has dropped
         // the portals.
         let per_parsetree_context =
-            (!is_last).then(|| mcx.context().new_child_bump("per-parsetree message context"));
+            (!is_last).then(|| mcx.context().new_child_wholesale("per-parsetree message context"));
         let smcx: Mcx<'_> = per_parsetree_context.as_ref().map_or(mcx, |c| c.mcx());
         let result = (|| -> PgResult<()> {
             let querytree_list = pg_analyze_and_rewrite_fixedparams(
@@ -550,13 +910,16 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             )?;
             crate::stmt_trace::probe("q.rewrite");
 
-            let plantree_list = pg_plan_queries(
-                smcx,
-                querytree_list,
-                query_string,
-                CURSOR_OPT_PARALLEL_OK,
-                ParamListHandle::NULL,
-            )?;
+            // pgrust.point_path: a statement whose plan is built without the planner (a SELECT without FROM)
+            let skipped = if gravity_entry_seams::plan_skip::is_installed() {
+                gravity_entry_seams::plan_skip::call(smcx, querytree_list, dest)?
+            } else {
+                Err(querytree_list)
+            };
+            let plantree_list = match skipped {
+                Ok(plans) => plans,
+                Err(querytree_list) => pg_plan_queries(smcx, querytree_list, query_string, CURSOR_OPT_PARALLEL_OK, ParamListHandle::NULL)?,
+            };
             crate::stmt_trace::probe("q.plan");
 
             if snapshot_set {
@@ -565,20 +928,67 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
 
             check_for_interrupts()?;
 
+            // Gravity: a plain-text statement to the wire runs here with no
+            // portal, each statement of a multi-statement string too (its
+            // implicit transaction block's per-statement end is the portal
+            // path's); else the incumbent portal path. D3134: postgres
+            // --single's (DestDebug, the browser's postgres.wasm) too, so a
+            // statement there is the server's uncounted simple-query run, not a
+            // portal pull Gravity must assume may count its rows.
+            if plantree_list.len() == 1 && matches!(dest, CommandDest::Remote | CommandDest::Debug) {
+                let mut greceiver = tcop_dest::CreateDestReceiver(dest);
+                // D3550: the statement holds the unnamed portal's place while
+                // Gravity runs it (an unnamed portal left by the extended
+                // protocol dropped first, as CreatePortal("", true, true) does)
+                let held = portalmem::HoldUnnamedPortal()?;
+                let replan = replan_eligible(&plantree_list[0]);
+                if replan {
+                    gravity_entry_seams::replan_arm::call();
+                }
+                let served = match gravity_entry_seams::simple::call(&plantree_list[0], &mut greceiver) {
+                    Err(e) if replan && gravity_entry_seams::simple_refused_at_admission::call() => {
+                        replan_refused(smcx, query_string, idx, &mut greceiver, e)
+                    }
+                    r => {
+                        if replan {
+                            gravity_entry_seams::replan_end::call(false);
+                        }
+                        r
+                    }
+                };
+                drop(held);
+                if served.is_err() {
+                    leave_failed_unnamed_portal(query_string, command_tag);
+                }
+                if let Some(qc) = served? {
+                    greceiver.destroy();
+                    end_parsetree(stmt, is_last, use_implicit_block)?;
+                    tcop_dest::EndCommand(&qc, dest, false)?;
+                    return Ok(());
+                }
+            }
+
             let portal = portalmem::CreatePortal("", true, true)?;
             portal.borrow_mut().visible = false;
 
             // SAFETY: `plantree_list` is arena-backed by `mcx` and neither moves
             // nor drops before `stmt_list::free(stmts)` / the next reset_all().
             let stmts = unsafe { pquery::stmt_list::register(&plantree_list) };
-            portalmem::PortalDefineQuery(
-                &portal,
-                None,
-                query_string,
-                command_tag,
-                stmts,
-                CachedPlanHandle::NULL,
-            )?;
+            // SAFETY: `query_string` is the MessageContext message, which
+            // outlives this unnamed portal: the portal is dropped below on
+            // success, or by error_recovery's AbortCurrentTransaction on
+            // failure, and MessageContext is reset only at the top of the
+            // next main-loop iteration. C shares the pointer the same way
+            // (`portal->sourceText = sourceText`).
+            unsafe {
+                portalmem::PortalDefineQuerySharedText(
+                    &portal,
+                    query_string,
+                    command_tag,
+                    stmts,
+                    CachedPlanHandle::NULL,
+                )
+            };
 
             pquery::PortalStart(&portal, ParamListHandle::NULL, 0, None)?;
             crate::stmt_trace::probe("q.portalstart");
@@ -633,22 +1043,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
             portalmem::PortalDrop(&portal, false)?;
             pquery::stmt_list::free(stmts);
 
-            if is_last {
-                if use_implicit_block {
-                    xact::EndImplicitTransactionBlock();
-                }
-                finish_xact_command()?;
-            } else if stmt.node_tag() == NodeTag::T_TransactionStmt {
-                finish_xact_command()?;
-            } else {
-                debug_assert!(
-                    (xact::MyXactFlags() & types_core::xact::XACT_FLAGS_NEEDIMMEDIATECOMMIT) == 0
-                );
-
-                xact::CommandCounterIncrement()?;
-
-                disable_statement_timeout()?;
-            }
+            end_parsetree(stmt, is_last, use_implicit_block)?;
 
             tcop_dest::EndCommand(&qc, dest, false)?;
             Ok(())
@@ -671,21 +1066,7 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
     }
 
     match check_log_duration(was_logged) {
-        (1, msec_str) => {
-            ereport(LOG)
-                .errmsg(format!("duration: {msec_str} ms"))
-                .errhidestmt(true)
-                .finish(loc(1362, "exec_simple_query"))?;
-        }
-        (2, msec_str) => {
-            let mut rep = ereport(LOG)
-                .errmsg(format!("duration: {msec_str} ms  statement: {query_string}"))
-                .errhidestmt(true);
-            if let Some(detail) = errdetail_execute(&parsetree_list)? {
-                rep = rep.errdetail(detail);
-            }
-            rep.finish(loc(1367, "exec_simple_query"))?;
-        }
+        (kind @ (1 | 2), msec_str) => log_duration_line(kind, &msec_str, &parsetree_list, query_string)?,
         _ => {}
     }
 
@@ -693,8 +1074,26 @@ pub fn exec_simple_query<'mcx>(mcx: Mcx<'mcx>, query_string: &'mcx str) -> PgRes
         ShowUsage("QUERY STATISTICS")?;
     }
 
+    // C: `debug_query_string = NULL;` here, after the duration line. A statement that finished leaves no retired text
+    // behind; the `?` paths above still drop the guard, which keeps the text for the error's STATEMENT line (D4481).
+    _debug_query.finish();
 
     Ok(())
+}
+
+fn end_parsetree(stmt: Node<'_>, is_last: bool, use_implicit_block: bool) -> PgResult<()> {
+    if is_last {
+        if use_implicit_block {
+            xact::EndImplicitTransactionBlock();
+        }
+        finish_xact_command()
+    } else if stmt.node_tag() == NodeTag::T_TransactionStmt {
+        finish_xact_command()
+    } else {
+        debug_assert!((xact::MyXactFlags() & types_core::xact::XACT_FLAGS_NEEDIMMEDIATECOMMIT) == 0);
+        xact::CommandCounterIncrement()?;
+        disable_statement_timeout()
+    }
 }
 
 // errdetail_execute (postgres.c:2487): "prepare: <query>" for the first
@@ -715,6 +1114,8 @@ fn errdetail_execute(raw_parsetree_list: &[RawStmt<'_>]) -> PgResult<Option<Stri
 }
 
 pub fn start_xact_command() -> PgResult<()> {
+    init_small::globals::ForgetInterruptRaised();
+    init_small::globals::SetRedeliverInterrupts(0);
     if !xact_started() {
         xact::StartTransactionCommand()?;
         set_xact_started(true);
@@ -830,6 +1231,8 @@ pub(crate) fn check_log_duration_impl(
         return (0, String::new());
     }
 
+    // TimestampDifference (timestamp.c:1697): a nonpositive difference is 0/0.
+    let diff_us = diff_us.max(0);
     let secs = diff_us / 1_000_000;
     let usecs = (diff_us % 1_000_000) as i64;
     let msecs = usecs / 1000;
@@ -862,6 +1265,10 @@ pub(crate) fn check_log_duration_impl(
 
 fn enable_statement_timeout() -> PgResult<()> {
     debug_assert!(xact_started());
+    arm_statement_timeout()
+}
+
+pub(crate) fn arm_statement_timeout() -> PgResult<()> {
     let statement_timeout = lmgr_proc::globals::StatementTimeout();
     let transaction_timeout = lmgr_proc::globals::TransactionTimeout();
     // An earlier-or-equal TRANSACTION_TIMEOUT subsumes the statement timer.

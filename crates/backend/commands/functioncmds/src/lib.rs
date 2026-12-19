@@ -22,7 +22,8 @@ use types_core::{
 };
 use types_error::{
     PgError, PgResult, ERRCODE_INSUFFICIENT_PRIVILEGE, ERRCODE_INVALID_FUNCTION_DEFINITION,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_SYNTAX_ERROR, ERRCODE_TOO_MANY_ARGUMENTS,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_QUERY_CANCELED, ERRCODE_SYNTAX_ERROR,
+    ERRCODE_TOO_MANY_ARGUMENTS,
     ERRCODE_UNDEFINED_OBJECT, ERROR,
 };
 use types_nodes::parsenodes::{
@@ -174,24 +175,8 @@ fn defel_str<'mcx>(defel: &DefElem<'mcx>) -> &'mcx str {
         .sval
 }
 
-// defGetNumeric (define.c) over the NumericOnly shapes (Integer | Float).
 fn defel_numeric(defel: &DefElem<'_>) -> PgResult<f32> {
-    let arg = defel.arg.expect("DefElem numeric arg");
-    if let Some(i) = arg.as_integer() {
-        return Ok(i.ival as f32);
-    }
-    if let Some(f) = arg.as_float() {
-        return f.fval.parse::<f32>().map_err(|_| {
-            err(
-                format!("{} requires a numeric value", defel.defname.unwrap_or("")),
-                ERRCODE_SYNTAX_ERROR,
-            )
-        });
-    }
-    Err(err(
-        format!("{} requires a numeric value", defel.defname.unwrap_or("")),
-        ERRCODE_SYNTAX_ERROR,
-    ))
+    commands_define::defGetNumeric(defel).map(|v| v as f32)
 }
 
 fn interpret_func_volatility(defel: &DefElem<'_>) -> i8 {
@@ -232,12 +217,13 @@ fn interpret_func_support(mcx: Mcx<'_>, defel: &DefElem<'_>) -> PgResult<Oid> {
     let proc_oid = parse_func::LookupFuncName(proc_name, 1, &arg_types, true)?;
     if !types_core::OidIsValid(proc_oid) {
         // C: errmsg("function %s does not exist", func_signature_string(
-        // procName, 1, NIL, argList)); argList is exactly [INTERNALOID],
-        // so the signature always renders as "<name>(internal)".
+        // procName, 1, NIL, argList)); the one INTERNALOID argument renders
+        // through format_type_be (quote_all_identifiers applies).
         return Err(err(
             format!(
-                "function {}(internal) does not exist",
-                catalog_objectaddress::NameListToString(proc_name)
+                "function {}({}) does not exist",
+                catalog_objectaddress::NameListToString(proc_name),
+                format_type::format_type_be(types_core::INTERNALOID)?
             ),
             types_error::ERRCODE_UNDEFINED_FUNCTION,
         ));
@@ -404,6 +390,17 @@ fn compute_function_attributes<'mcx>(
     })
 }
 
+fn language_handler_is_ported(mcx: Mcx<'_>, languageOid: Oid) -> PgResult<bool> {
+    let Some(langrow) = syscache_seams::lookup_pg_language_fmgr::call(languageOid)? else {
+        return Ok(false);
+    };
+    if langrow.lanplcallfoid == InvalidOid {
+        return Ok(false);
+    }
+    Ok(syscache_seams::lookup_pg_proc_prosrc::call(mcx, langrow.lanplcallfoid)?
+        .is_some_and(|prosrc| fmgr_core::is_registered_c_lang_fn(&prosrc)))
+}
+
 // LookupTypeName/typenameTypeId (parse_type.c) for function signatures:
 // setof rides on the TypeName; shell types and decorated names are loud.
 fn resolve_type_name<'mcx>(
@@ -441,7 +438,7 @@ fn resolve_type_oid<'mcx>(
     tn: &TypeName<'_>,
 ) -> PgResult<Oid> {
     if tn.pct_type {
-        return resolve_pct_type(mcx, tn);
+        return resolve_pct_type(mcx, pstate, tn);
     }
 
     let typoid = if tn.names.is_nil() {
@@ -449,45 +446,33 @@ fn resolve_type_oid<'mcx>(
         // TypeName carries its OID already.
         tn.typeOid
     } else {
-        // C DeconstructQualifiedName's default arm raises the
-        // improper-qualified-name error itself for 0 or >3 parts; collect
-        // every part so it can.
+        // DeconstructQualifiedName raises the 0 / >3 part error itself.
         let names: Vec<&str> =
             tn.names.iter().map(|n| n.as_string().expect("TypeName names").sval).collect();
         let (schemaname, typname) = catalog_namespace::DeconstructQualifiedName(&names)?;
 
         let typoid = match schemaname {
             Some(schemaname) => {
-                let namespace_id = catalog_namespace::LookupExplicitNamespace(schemaname, false)
-                    .map_err(|e| match pstate {
-                        // pcb_error_callback (parse_node.c:170).
-                        Some(ps) => Box::new((*e).with_cursor_position(
-                            parser_small1::parser_errposition(
-                                ps,
-                                tn.location,
-                                mbutils::GetDatabaseEncoding(),
-                            ),
-                        )),
-                        None => e,
-                    })?;
-                syscache_seams::lookup_pg_type_oid_by_name::call(typname, namespace_id)?
-            }
-            None => {
-                let mut found = InvalidOid;
-                for &namespace_id in catalog_namespace::fetch_search_path(mcx, true)?.iter() {
-                    found =
-                        syscache_seams::lookup_pg_type_oid_by_name::call(typname, namespace_id)?;
-                    if found != InvalidOid {
-                        break;
+                // pcb_error_callback (parse_node.c:170) spans both lookups.
+                let at_tn = |e: Box<PgError>| match pstate {
+                    Some(ps) if e.sqlstate() != ERRCODE_QUERY_CANCELED => {
+                        Box::new((*e).with_cursor_position(parser_small1::parser_errposition(
+                            ps,
+                            tn.location,
+                            mbutils::GetDatabaseEncoding(),
+                        )))
                     }
-                }
-                found
+                    _ => e,
+                };
+                let namespace_id = catalog_namespace::LookupExplicitNamespace(schemaname, false)
+                    .map_err(at_tn)?;
+                syscache_seams::lookup_pg_type_oid_by_name::call(typname, namespace_id)
+                    .map_err(at_tn)?
             }
+            None => catalog_namespace::TypenameGetTypidExtended(typname, true)?,
         };
         typoid
     };
-    // LookupTypeNameExtended (parse_type.c): an array reference yields the
-    // array type of the base.
     let typoid = if typoid != InvalidOid && !tn.arrayBounds.is_nil() {
         lsyscache::get_array_type(typoid)?
     } else {
@@ -496,14 +481,22 @@ fn resolve_type_oid<'mcx>(
     // C typenameTypeId: the typmod is validated by typenameTypeMod, then
     // discarded — function signatures store bare type OIDs.
     if typoid != InvalidOid && !tn.typmods.is_nil() {
-        parse_utilcmd::typenameTypeMod(mcx, None, tn, typoid)?;
+        parse_utilcmd::typenameTypeMod(mcx, pstate, tn, typoid)?;
     }
     Ok(typoid)
 }
 
 // LookupTypeNameExtended's %TYPE arm (parse_type.c): the type of an existing
 // relation column, plus the intentionally unpositioned conversion NOTICE.
-fn resolve_pct_type<'mcx>(mcx: Mcx<'mcx>, tn: &TypeName<'_>) -> PgResult<Oid> {
+fn resolve_pct_type<'mcx>(
+    mcx: Mcx<'mcx>,
+    pstate: Option<&parser_small1::ParseState<'_, 'mcx>>,
+    tn: &TypeName<'_>,
+) -> PgResult<Oid> {
+    let at = |msg: String, sqlstate: types_error::SqlState| match pstate {
+        Some(ps) => err_at(ps, tn.location, msg, sqlstate),
+        None => err(msg, sqlstate),
+    };
     let nnames = tn.names.len();
     let mut names: [&str; 4] = [""; 4];
     if (1..=4).contains(&nnames) {
@@ -517,13 +510,14 @@ fn resolve_pct_type<'mcx>(mcx: Mcx<'mcx>, tn: &TypeName<'_>) -> PgResult<Oid> {
         4 => (Some(names[0]), Some(names[1]), names[2], names[3]),
         n => {
             let which = if n < 2 { "too few" } else { "too many" };
-            let joined = tn
-                .names
-                .iter()
-                .map(|x| x.as_string().expect("TypeName names").sval)
-                .collect::<Vec<_>>()
-                .join(".");
-            return Err(err(
+            let mut joined = String::new();
+            for (i, x) in tn.names.iter().enumerate() {
+                if i > 0 {
+                    joined.push('.');
+                }
+                joined.push_str(x.as_string().expect("TypeName names").sval);
+            }
+            return Err(at(
                 format!("improper %TYPE reference ({which} dotted names): {joined}"),
                 ERRCODE_SYNTAX_ERROR,
             ));
@@ -540,12 +534,9 @@ fn resolve_pct_type<'mcx>(mcx: Mcx<'mcx>, tn: &TypeName<'_>) -> PgResult<Oid> {
     let relid = namespace_seams::range_var_get_relid::call(mcx, &rv, types_rel::NoLock, false)?;
     let attnum = lsyscache::get_attnum(relid, field)?;
     if attnum == 0 {
-        return Err(Box::new(
-            PgError::new(
-                ERROR,
-                format!("column \"{field}\" of relation \"{relname}\" does not exist"),
-            )
-            .with_sqlstate(types_error::ERRCODE_UNDEFINED_COLUMN),
+        return Err(at(
+            format!("column \"{field}\" of relation \"{relname}\" does not exist"),
+            types_error::ERRCODE_UNDEFINED_COLUMN,
         ));
     }
     let typoid = lsyscache::get_atttype(relid, attnum)?;
@@ -666,14 +657,14 @@ fn compute_return_type<'mcx>(
         let mut buf = [""; 4];
         let nnames = returnType.names.len();
         if !(1..=3).contains(&nnames) {
-            return Err(catalog_namespace::improper_qualified_name_joined(
-                returnType
-                    .names
-                    .iter()
-                    .map(|n| n.as_string().expect("TypeName names").sval)
-                    .collect::<Vec<_>>()
-                    .join("."),
-            ));
+            let mut joined = String::new();
+            for (i, n) in returnType.names.iter().enumerate() {
+                if i > 0 {
+                    joined.push('.');
+                }
+                joined.push_str(n.as_string().expect("TypeName names").sval);
+            }
+            return Err(catalog_namespace::improper_qualified_name_joined(joined));
         }
         for (i, n) in returnType.names.iter().enumerate() {
             buf[i] = n.as_string().expect("TypeName names").sval;
@@ -876,7 +867,7 @@ pub fn interpret_function_parameter_list<'mcx>(
                 "DEFAULT",
             )?;
             parse_collate::assign_expr_collations(mcx, pstate, def)?;
-            if !pstate.p_rtable.is_nil() || var_seams::contain_var_clause::call(def) {
+            if !pstate.p_rtable.is_nil() || var_seams::contain_var_clause::call(def)? {
                 return Err(Box::new(
                     (*err(
                         "cannot use table references in parameter default value".to_string(),
@@ -1181,10 +1172,12 @@ pub fn CreateFunction<'mcx>(
     cache_syscache::ReleaseSysCache(lang_tuple);
 
     if languageOid != SQLlanguageId && languageOid != INTERNALlanguageId
-        && languageOid != ClanguageId && language != "plpgsql"
+        && languageOid != ClanguageId && !language_handler_is_ported(mcx, languageOid)?
     {
-        // Languages beyond sql, internal, c and plpgsql: further PLs arrive
-        // as in-tree Rust ports, never via dlopen (no-dlopen carve,
+        // Languages beyond sql, internal, c and the registered PL handlers
+        // (any language whose call handler is one — CREATE LANGUAGE alias
+        // HANDLER plpgsql_call_handler): further PLs arrive as in-tree Rust
+        // ports, never via dlopen (no-dlopen carve,
         // docs/design/carve-ratifications.md §2).
         return Err(err(
             format!("language \"{language}\" is not supported yet"),
@@ -1389,7 +1382,7 @@ fn proconfig_entries(mcx: Mcx<'_>, d: datum::Datum) -> PgResult<Vec<String>> {
     };
     let image = detoast_seams::detoast_attr::call(mcx, raw)?;
     let elems = datum::array_build::deconstruct_array_image(mcx, &image, -1, false, b'i')?;
-    let mut out = Vec::with_capacity(elems.len());
+    let mut out = ::mcx::std_vec_with_capacity("commands", elems.len())?;
     for e in elems.iter() {
         let ep = e.as_usize() as *const u8;
         // SAFETY: by-ref text element datum inside the detoasted image.
@@ -1405,7 +1398,7 @@ fn entries_to_text_array<'mcx>(
     mcx: Mcx<'mcx>,
     entries: &[String],
 ) -> PgResult<mcx::PgVec<'mcx, u8>> {
-    let mut texts = Vec::with_capacity(entries.len());
+    let mut texts = ::mcx::std_vec_with_capacity("commands", entries.len())?;
     let mut elems: mcx::PgVec<'mcx, datum::Datum> = mcx::vec_with_capacity_in(mcx, entries.len())?;
     for e in entries {
         texts.push(varlena::cstring_to_text(mcx, e.as_bytes())?);
@@ -1663,8 +1656,8 @@ pub fn AlterFunction<'mcx>(
     let mut newtup = heaptuple::heap_modify_tuple(mcx, t, desc, &values, &repl_null, &repl_repl)?;
     catalog_indexing::CatalogTupleUpdate(mcx, &rel, &t.t_self, &mut newtup)?;
 
-    // C: InvokeObjectPostAlterHook — object_access_hook surface is absent by
-    // design in this port.
+    objectaccess::InvokeObjectPostAlterHook(PROCEDURE_RELATION_ID, funcOid, 0)?;
+
     rel.close(types_rel::NoLock)?;
 
     Ok(address)
@@ -1838,9 +1831,12 @@ pub fn ExecuteDoStmt<'mcx>(
         atomic,
     };
     let mut flinfo = fmgr_core::fmgr_info(laninline)?;
-    types_fmgr::function_call1_coll(
+    // C runs the inline handler in the statement's CurrentMemoryContext; its void result needs none, the frame names one.
+    let call_cx = mcx::MemoryContext::new_bump("ExecuteDoStmt");
+    types_fmgr::function_call1_coll_in(
         &mut flinfo,
         types_core::InvalidOid,
+        call_cx.mcx(),
         datum::Datum::from_usize(&codeblock as *const _ as usize),
     )?;
     Ok(())
@@ -1937,6 +1933,10 @@ pub fn ExecuteCallStmt<'mcx>(
         exec_vals: None,
         n_exec: 0,
         param_callback: None,
+        param_expanded: None,
+        param_rw: None,
+        param_ro_expanded: None,
+        extern_fetch: None,
     };
 
     if !atomic {
@@ -1945,10 +1945,19 @@ pub fn ExecuteCallStmt<'mcx>(
     }
 
     let mut slots = execexpr::EvalSlots::default();
+    // C functioncmds.c:2276: the argument estate outlives the procedure call.
+    let mut arg_states = Vec::new();
+    arg_states
+        .try_reserve(nargs)
+        .map_err(|_| mcx::oom_named("ExecuteCallStmt", nargs * core::mem::size_of::<execexpr::ExprState>()))?;
     for (i, arg) in fexpr.args.iter().enumerate() {
+        // ExecPrepareExpr: expression_planner before ExecInitExpr.
+        let arg = clauses::eval_const_expressions(mcx, arg)?;
+        nodes_core::fix_opfuncids(arg)?;
         let mut state = execexpr::exec_init_expr(mcx, Some(arg), bind)?.expect("arg is Some");
         state.arm_result_mcx(mcx);
         fcinfo.args[i] = execexpr::exec_eval_expr(&mut state, &mut slots)?;
+        arg_states.push(state);
     }
 
     if !atomic {

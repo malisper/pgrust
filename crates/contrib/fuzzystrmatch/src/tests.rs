@@ -76,14 +76,14 @@ fn metaphone_limit_errors() {
 
 #[test]
 fn dmetaphone_oracle() {
-    let (p, a) = dmetaphone::double_metaphone(b"gumbo");
+    let (p, a) = dmetaphone::double_metaphone(b"gumbo").unwrap();
     assert_eq!((p.as_slice(), a.as_slice()), (&b"KMP"[..], &b"KMP"[..]));
     // Classic primary/alternate splits (C dmetaphone reference behavior).
-    let (p, a) = dmetaphone::double_metaphone(b"Schmidt");
+    let (p, a) = dmetaphone::double_metaphone(b"Schmidt").unwrap();
     assert_eq!((p.as_slice(), a.as_slice()), (&b"XMT"[..], &b"SMT"[..]));
-    let (p, a) = dmetaphone::double_metaphone(b"Jose");
+    let (p, a) = dmetaphone::double_metaphone(b"Jose").unwrap();
     assert_eq!((p.as_slice(), a.as_slice()), (&b"HS"[..], &b"HS"[..]));
-    let (p, a) = dmetaphone::double_metaphone(b"");
+    let (p, a) = dmetaphone::double_metaphone(b"").unwrap();
     assert!(p.is_empty() && a.is_empty());
 }
 
@@ -165,4 +165,13 @@ fn ctype_follows_libc_locale() {
     assert_eq!(c_toupper(b'a'), b'A');
     assert!(c_isalpha(b'z'));
     assert_eq!(sx("\u{e9}"), "");
+}
+
+// dmetaphone.c:249 NewMetaString palloc(length + 7): the largest input that
+// still fits MaxAllocSize is 1073741816 bytes.
+#[test]
+fn dmetaphone_input_length_hits_max_alloc_size() {
+    assert!(dmetaphone_alloc_guard(1073741816).is_ok());
+    let err = dmetaphone_alloc_guard(1073741817).unwrap_err();
+    assert_eq!(err.message(), "invalid memory alloc request size 1073741824");
 }

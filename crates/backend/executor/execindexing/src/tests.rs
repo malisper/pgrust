@@ -20,7 +20,6 @@ use ::types_nbtree::{
     XLOG_BTREE_NEWROOT, XLOG_BTREE_SPLIT_L, XLOG_BTREE_SPLIT_R,
 };
 use ::types_nodes::node_tree::Node;
-use ::types_nodes::plannodes::{IndexScan, Plan, Scan};
 use ::types_nodes::primnodes::OpExpr;
 use ::types_nodes::NodeList;
 use ::types_rel::{
@@ -32,8 +31,6 @@ use ::types_snapshot::{SnapshotData, SnapshotType};
 use ::types_storage::bufpage::SizeOfPageHeaderData;
 use ::types_tuple::tupdesc::CompactAttribute;
 use ::types_tuple::{NameData, TupleDescData};
-use executils::EStateData;
-use nodeindexscan::{exec_end_index_scan, exec_index_scan, exec_init_index_scan_rel};
 
 const HEAP_OID: Oid = 61000;
 const IDX_OID: Oid = 61001;
@@ -45,7 +42,6 @@ const F_INT4EQ: Oid = 65;
 const OP_INT4GT: Oid = 521;
 const F_INT4GT: Oid = 147;
 const F_BTINT4CMP: Oid = 351;
-const INDEX_VAR: i32 = -3;
 
 #[repr(align(8))]
 struct TestPage([u8; BLCKSZ]);
@@ -91,6 +87,7 @@ fn empty_bt_meta() -> Box<TestPage> {
     p.0[12..14].copy_from_slice(&(SizeOfPageHeaderData as u16).to_ne_bytes());
     p.0[14..16].copy_from_slice(&(special as u16).to_ne_bytes());
     p.0[16..18].copy_from_slice(&(special as u16).to_ne_bytes());
+    p.0[18..20].copy_from_slice(&(BLCKSZ as u16 | 4).to_ne_bytes());
     let metad = BTMetaPageData {
         btm_magic: BTREE_MAGIC,
         btm_version: BTREE_VERSION,
@@ -132,7 +129,31 @@ fn reset_fixture() {
     });
 }
 
+macro_rules! seam_default {
+    ($seam:path, $imp:expr) => {{
+        use $seam as __s;
+        if !__s::is_installed() {
+            __s::set($imp);
+        }
+    }};
+}
+
 fn install() {
+    static PRE: Once = Once::new();
+    PRE.call_once(|| {
+        seam_default!(postgres_seams::check_for_interrupts, || {
+            if CANCEL_PENDING.load(Ordering::Relaxed) {
+                return Err(Box::new(
+                    ::types_error::PgError::error("canceling statement due to user request")
+                        .with_sqlstate(::types_error::ERRCODE_QUERY_CANCELED),
+                ));
+            }
+            Ok(())
+        });
+        seam_default!(backend_progress_seams::pgstat_progress_update_param, |index, val| {
+            PROGRESS_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((index, val));
+        });
+    });
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         genam_seams::build_index_value_description::set(|_, _, _| Ok(None));
@@ -433,7 +454,7 @@ fn heap_relation_data(mcx: Mcx<'_>) -> RelationData<'_> {
         pgstat_enabled: Cell::new(false),
         pgstat_link: core::cell::Cell::new((0, core::ptr::null_mut())),
         rd_amcache: Default::default(),
-        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(),
+        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(), rd_amcache_bloom: Default::default(),
         rd_support: PgVec::new_in(mcx),
         rd_supportinfo: Default::default(),
         rd_opcoptions: Default::default(),
@@ -496,7 +517,7 @@ fn index_relation_data(mcx: Mcx<'_>, unique: bool) -> RelationData<'_> {
         pgstat_enabled: Cell::new(false),
         pgstat_link: core::cell::Cell::new((0, core::ptr::null_mut())),
         rd_amcache: Default::default(),
-        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(),
+        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(), rd_amcache_bloom: Default::default(),
         rd_support: PgVec::new_in(mcx),
         rd_supportinfo: Default::default(),
         rd_opcoptions: Default::default(),
@@ -538,65 +559,33 @@ fn static_mvcc_snapshot() -> Rc<SnapshotData<'static>> {
     Rc::new(SnapshotData::sentinel(ctx.mcx(), SnapshotType::SNAPSHOT_MVCC))
 }
 
-fn matching_tlist<'mcx>(mcx: Mcx<'mcx>) -> NodeList<'mcx> {
-    let var = Node::mk_var(mcx, 1, 1, INT4OID, -1, 0, 0).unwrap();
-    let tle = Node::mk_target_entry(mcx, var, 1, None, false).unwrap();
-    NodeList::make1(mcx, tle).unwrap()
-}
-
-fn indexqual<'mcx>(mcx: Mcx<'mcx>, varno: i32, opno: Oid, opfuncid: Oid, k: i32) -> NodeList<'mcx> {
-    let var = Node::mk_var(mcx, varno, 1, INT4OID, -1, 0, 0).unwrap();
-    let c = Node::mk_const(mcx, INT4OID, -1, 0, 4, Datum::from_i32(k), false, true).unwrap();
-    let args = NodeList::make2(mcx, var, c).unwrap();
-    let op = Node::mk(
-        mcx,
-        OpExpr {
-            opno,
-            opfuncid,
-            opresulttype: 16,
-            opretset: false,
-            opcollid: 0,
-            inputcollid: 0,
-            args,
-            location: -1,
-        },
-    )
-    .unwrap();
-    NodeList::make1(mcx, op).unwrap()
-}
-
-fn mk_index_scan<'mcx>(mcx: Mcx<'mcx>, opno: Oid, opfuncid: Oid, k: i32) -> IndexScan<'mcx> {
-    IndexScan {
-        scan: Scan {
-            plan: Plan { targetlist: matching_tlist(mcx), ..Default::default() },
-            scanrelid: 1,
-        },
-        indexid: IDX_OID,
-        indexqual: indexqual(mcx, INDEX_VAR, opno, opfuncid, k),
-        indexqualorig: indexqual(mcx, 1, opno, opfuncid, k),
-        indexorderby: NodeList::nil(),
-        indexorderbyorig: NodeList::nil(),
-        indexorderbyops: Default::default(),
-        indexorderdir: 1,
-    }
-}
-
 fn scan_values<'mcx>(mcx: Mcx<'mcx>, opno: Oid, opfuncid: Oid, k: i32) -> Vec<i32> {
-    let node = mk_index_scan(mcx, opno, opfuncid, k);
-    let rel = Relation::open(heap_relation_data(mcx), None);
+    let strategy: u16 = match opno {
+        OP_INT4EQ => 3,
+        OP_INT4GT => 5,
+        _ => panic!("scan_values: operator {opno}"),
+    };
+    let heap = Relation::open(heap_relation_data(mcx), None);
     let index_rel = Relation::open(index_relation_data(mcx, UNIQUE_IDX.with(Cell::get)), None);
-    let mut estate = EStateData::new_in(mcx);
-    estate.es_snapshot = Some(static_mvcc_snapshot());
-    let mut state = exec_init_index_scan_rel(mcx, &node, &mut estate, rel, index_rel).unwrap();
+    let mut key = ::types_scan::scankey::ScanKeyData::empty();
+    key.sk_attno = 1;
+    key.sk_strategy = strategy;
+    key.sk_subtype = INT4OID;
+    fmgr_core::fmgr_info_into(opfuncid, &mut key.sk_func).unwrap();
+    key.sk_argument = Datum::from_i32(k);
+    let keys = [key];
+    let mut scan = indexam::index_beginscan(mcx, &heap, &index_rel, static_mvcc_snapshot(), 1, 0).unwrap();
+    indexam::index_rescan(&mut scan, Some(&keys), None).unwrap();
+    let mut slot = exectuples::make_tuple_table_slot(mcx, TupleSlotKind::BufferHeapTuple, Some(heap.rd_att.clone()));
     let mut out = Vec::new();
-    while let Some(id) = exec_index_scan(&mut state, &mut estate).unwrap() {
+    while indexam::index_getnext_slot(mcx, &mut scan, ::types_scan::sdir::ForwardScanDirection, &mut slot).unwrap() {
         let mut isnull = false;
-        let v = exectuples::slot_getattr(estate.slot_mut(id), 1, &mut isnull);
+        let v = exectuples::slot_getattr(&mut slot, 1, &mut isnull);
         assert!(!isnull);
         out.push(v.as_i32());
     }
-    exec_end_index_scan(&mut state).unwrap();
-    estate.exec_reset_tuple_table(false);
+    exectuples::exec_clear_tuple(&mut slot, mcx);
+    indexam::index_endscan(scan).unwrap();
     out
 }
 
@@ -718,8 +707,8 @@ fn unique_index_conflict_surfaces_23505() {
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A pending query cancel for the harness's check_for_interrupts seam
-/// (installed in `install_b139_seams` BEFORE test_boot so the boot stub
-/// stays out). Deliberately NOT InterruptPending: the heapam/nbtree wrappers
+/// (installed first in `install()`, BEFORE test_boot, so the boot stub
+/// stays out whatever test runs first: D834). Deliberately NOT InterruptPending: the heapam/nbtree wrappers
 /// gate their seam call on that global, so only a direct per-tuple
 /// CHECK_FOR_INTERRUPTS() (index.c:3272) reaches the seam here.
 static CANCEL_PENDING: AtomicBool = AtomicBool::new(false);
@@ -745,14 +734,6 @@ fn take_progress() -> Vec<(usize, i64)> {
     std::mem::take(&mut *PROGRESS_LOG.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-macro_rules! seam_default {
-    ($seam:path, $imp:expr) => {{
-        use $seam as __s;
-        if !__s::is_installed() {
-            __s::set($imp);
-        }
-    }};
-}
 
 /// Seams the b139 witnesses need on top of `install()`: the cancel-aware
 /// CHECK_FOR_INTERRUPTS, a progress-parameter recorder, and the snapshot
@@ -760,21 +741,6 @@ macro_rules! seam_default {
 /// resowner and xact isolation seams) that IndexCheckExclusion and the
 /// concurrent build-scan lane take.
 fn install_b139_seams() {
-    static PRE: Once = Once::new();
-    PRE.call_once(|| {
-        seam_default!(postgres_seams::check_for_interrupts, || {
-            if CANCEL_PENDING.load(Ordering::Relaxed) {
-                return Err(Box::new(
-                    ::types_error::PgError::error("canceling statement due to user request")
-                        .with_sqlstate(::types_error::ERRCODE_QUERY_CANCELED),
-                ));
-            }
-            Ok(())
-        });
-        seam_default!(backend_progress_seams::pgstat_progress_update_param, |index, val| {
-            PROGRESS_LOG.lock().unwrap_or_else(|e| e.into_inner()).push((index, val));
-        });
-    });
     install();
     static POST: Once = Once::new();
     POST.call_once(|| {
@@ -1181,6 +1147,7 @@ mod rem_w2_011_index_unchanged {
             ii_WithoutOverlaps: false,
             ii_CheckedUnchanged: false,
             ii_IndexUnchanged: false,
+            ii_ParallelWorkers: 0,
         }
     }
 

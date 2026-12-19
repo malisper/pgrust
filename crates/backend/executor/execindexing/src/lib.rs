@@ -21,8 +21,8 @@ mod tests;
 
 mod build_scan;
 pub use build_scan::{
-    table_index_build_range_scan, table_index_build_range_scan_with_xmin, table_index_build_scan,
-    table_index_build_scan_with_snapshot,
+    pgrc_index_check, table_index_build_range_scan, table_index_build_range_scan_with_xmin, table_index_build_scan,
+    table_index_build_scan_parallel, table_index_build_scan_with_snapshot,
 };
 mod validate_scan;
 pub use validate_scan::{table_index_validate_scan, ValidateIndexState};
@@ -56,6 +56,7 @@ pub struct IndexInfo<'mcx> {
     pub ii_Summarizing: bool,
     pub ii_Concurrent: bool,
     pub ii_BrokenHotChain: bool,
+    pub ii_ParallelWorkers: i32,
     // BuildSpeculativeIndexInfo fills these (empty otherwise); ii_UniqueOps
     // is only consulted by the exclusion lane, kept for C shape.
     pub ii_UniqueOps: [Oid; INDEX_MAX_KEYS as usize],
@@ -82,6 +83,10 @@ struct IdxExprCache {
     // C rd_exclops/rd_exclprocs/rd_exclstrats (relcache.c:5680), cleared by
     // relcache inval on the index like the trees above.
     excl: mcx::PgHashMap<'static, Oid, ExclInfo>,
+    // AllocSet home for check_exclusion_or_unique_constraint's per-call
+    // probe state (C pallocs and pfrees it per call; the query bump would
+    // retain every row's scan).
+    probe_mcx: Mcx<'static>,
     callbacks_registered: bool,
 }
 
@@ -102,16 +107,26 @@ fn with_expr_cache<R>(f: impl FnOnce(&mut IdxExprCache) -> R) -> R {
         let mut slot = cell.borrow_mut();
         let st = slot.get_or_insert_with(|| {
             let mcx = mcx::session_root("IndexExprContext").mcx();
+            // D4682: the teardown retires this root; clear the slot first, so a reused thread's next
+            // session builds a new one.
+            mcx::register_session_cleanup(Box::new(|| {
+                let _ = IDX_EXPR_CACHE.try_with(|c| drop(c.borrow_mut().take()));
+            }));
             core::mem::ManuallyDrop::new(IdxExprCache {
                 mcx,
                 exprs: mcx::PgHashMap::new_in(mcx),
                 preds: mcx::PgHashMap::new_in(mcx),
                 excl: mcx::PgHashMap::new_in(mcx),
+                probe_mcx: mcx::session_root("IndexProbeContext").mcx(),
                 callbacks_registered: false,
             })
         });
         f(st)
     })
+}
+
+fn probe_mcx() -> Mcx<'static> {
+    with_expr_cache(|st| st.probe_mcx)
 }
 
 fn IdxExprRelCallback(_arg: Datum, relid: Oid) {
@@ -195,6 +210,8 @@ pub fn RelationGetIndexPredicate<'mcx>(
     expr_cache_arm()?;
     let node = readfuncs::stringToNode(mcx, src.as_str())?;
     let folded = clauses::eval_const_expressions(mcx, node)?;
+    // relcache.c:5254-5257 canonicalize_qual: it drops redundant OR branches that would otherwise raise (1/(a-1) under
+    // `(a = 1 AND ...) OR a = 1`; D2761, pgrust main #2113)
     let canon = planner_seams::canonicalize_qual::call(mcx, folded, false)?;
     let out = clauses::make_ands_implicit(mcx, Some(canon))?;
     for e in out.iter() {
@@ -240,10 +257,11 @@ pub fn RelationGetExclusionInfo(
         procs[i] = lsyscache::operator::get_opcode(ops[i])?;
         let strat = lsyscache::amop::get_op_opfamily_strategy(ops[i], index.rd_opfamily[i])?;
         if strat == 0 {
-            panic!(
+            return Err(PgError::error(format!(
                 "could not find strategy for operator {} in family {}",
                 ops[i], index.rd_opfamily[i]
-            );
+            ))
+            .into());
         }
         strats[i] = strat as u16;
     }
@@ -321,6 +339,7 @@ pub fn BuildDummyIndexInfo<'mcx>(mcx: Mcx<'mcx>, index: &Relation<'_>) -> PgResu
         ii_WithoutOverlaps: false,
         ii_CheckedUnchanged: false,
         ii_IndexUnchanged: false,
+        ii_ParallelWorkers: 0,
     })
 }
 
@@ -369,6 +388,7 @@ pub fn BuildIndexInfo<'mcx>(mcx: Mcx<'mcx>, index: &Relation<'_>) -> PgResult<In
         ii_WithoutOverlaps: indexstruct.indisexclusion && indexstruct.indisunique,
         ii_CheckedUnchanged: false,
         ii_IndexUnchanged: false,
+        ii_ParallelWorkers: 0,
     })
 }
 
@@ -440,7 +460,6 @@ pub fn ExecOpenIndices<'mcx>(
     if indexoidlist.is_empty() {
         return Ok(state);
     }
-
     for &indexOid in indexoidlist.iter() {
         let indexDesc = indexam::index_open(mcx, indexOid, RowExclusiveLock)?;
         let mut ii = BuildIndexInfo(mcx, &indexDesc)?;
@@ -678,11 +697,6 @@ pub fn ExecInsertIndexTuples<'mcx>(
             } else {
                 (false, CeoucWaitMode::Wait)
             };
-            let mut existing_slot = exectuples::make_tuple_table_slot(
-                mcx,
-                ::types_slot::TupleSlotKind::BufferHeapTuple,
-                Some(heap_relation.rd_att.clone()),
-            );
             let indexRelation = &state.descs[i];
             satisfiesConstraint = check_exclusion_or_unique_constraint(
                 mcx,
@@ -696,7 +710,6 @@ pub fn ExecInsertIndexTuples<'mcx>(
                 false,
                 wait_mode,
                 violation_ok,
-                &mut existing_slot,
                 None,
             )?;
         }
@@ -783,8 +796,7 @@ impl<'mcx> ::nodes_core::NodeWalker<'mcx> for IndexExpressionChangedWalker<'_, '
 /// ExecCheckIndexConstraints: true if no arbiter (or any unique, when
 /// `arbiter_indexes` is empty) constraint conflicts with `slot`; otherwise
 /// false with the committed conflicting tuple's TID in `conflict_tid`.
-/// `tupleid` excludes an already-inserted self tuple from the recheck;
-/// `existing_slot` is caller-owned scratch in the result relation's format.
+/// `tupleid` excludes an already-inserted self tuple from the recheck.
 #[allow(clippy::too_many_arguments)]
 pub fn ExecCheckIndexConstraints<'mcx>(
     mcx: Mcx<'mcx>,
@@ -792,7 +804,7 @@ pub fn ExecCheckIndexConstraints<'mcx>(
     state: &mut ResultRelIndexState<'mcx>,
     heap_relation: &Relation<'mcx>,
     slot: &mut SlotData<'mcx>,
-    existing_slot: &mut SlotData<'mcx>,
+    _existing_slot: &mut SlotData<'mcx>,
     tupleid: &ItemPointerData,
     arbiter_indexes: &[Oid],
     conflict_tid: &mut ItemPointerData,
@@ -842,7 +854,6 @@ pub fn ExecCheckIndexConstraints<'mcx>(
             false,
             CeoucWaitMode::Wait,
             true,
-            existing_slot,
             Some(conflict_tid),
         )? {
             return Ok(false);
@@ -867,7 +878,7 @@ pub enum CeoucWaitMode {
 /// snapshot and (per waitMode) waits out in-progress inserters/deleters
 /// before deciding.
 #[allow(clippy::too_many_arguments)]
-fn check_exclusion_or_unique_constraint<'mcx>(
+pub fn check_exclusion_or_unique_constraint<'mcx>(
     mcx: Mcx<'mcx>,
     eval_mcx: Mcx<'_>,
     heap_relation: &Relation<'mcx>,
@@ -879,7 +890,6 @@ fn check_exclusion_or_unique_constraint<'mcx>(
     new_index: bool,
     wait_mode: CeoucWaitMode,
     violation_ok: bool,
-    existing_slot: &mut SlotData<'mcx>,
     mut conflict_tid: Option<&mut ItemPointerData>,
 ) -> PgResult<bool> {
     let indnkeyatts = index_info.ii_NumIndexKeyAttrs as usize;
@@ -914,12 +924,21 @@ fn check_exclusion_or_unique_constraint<'mcx>(
         }
     }
 
+    // execIndexing.c:783-952: the slot, keys and scan are per-call scratch,
+    // freed on return (the aset probe context frees on drop).
+    let pmcx: Mcx<'mcx> = probe_mcx();
+    let mut existing_slot = exectuples::make_tuple_table_slot(
+        pmcx,
+        ::types_slot::TupleSlotKind::BufferHeapTuple,
+        Some(heap_relation.rd_att.clone()),
+    );
+    let existing_slot = &mut existing_slot;
     let dirty = std::rc::Rc::new(::types_snapshot::SnapshotData::sentinel(
-        mcx,
+        pmcx,
         ::types_snapshot::SnapshotType::SNAPSHOT_DIRTY,
     ));
 
-    let mut scankeys: PgVec<'mcx, ::types_scan::scankey::ScanKeyData> = PgVec::new_in(mcx);
+    let mut scankeys: PgVec<'mcx, ::types_scan::scankey::ScanKeyData> = PgVec::new_in(pmcx);
     for i in 0..indnkeyatts {
         let mut key = ::types_scan::scankey::ScanKeyData::empty();
         key.sk_flags = if isnull[i] {
@@ -943,7 +962,7 @@ fn check_exclusion_or_unique_constraint<'mcx>(
         let mut conflict = false;
         let mut found_self = false;
         let mut scan = indexam::index_beginscan(
-            mcx,
+            pmcx,
             heap_relation,
             index_relation,
             dirty.clone(),
@@ -953,7 +972,7 @@ fn check_exclusion_or_unique_constraint<'mcx>(
         indexam::index_rescan(&mut scan, Some(&scankeys), None)?;
 
         while indexam::index_getnext_slot(
-            mcx,
+            pmcx,
             &mut scan,
             ::types_scan::ScanDirection::ForwardScanDirection,
             existing_slot,
@@ -1067,16 +1086,11 @@ pub fn IndexCheckExclusion<'mcx>(
     if ::types_rel::reindex::ReindexIsCurrentlyProcessingIndex(index_relation.rd_id) {
         ::types_rel::reindex::reset_reindex_processing();
     }
-    // C's econtext->ecxt_per_tuple_memory: reset after every checked tuple
-    // (index.c:3297), so expression/predicate results never accumulate
-    // across a large table.
-    let mut eval_cx = ::mcx::MemoryContext::new("IndexCheckExclusion");
+    // C's econtext->ecxt_per_tuple_memory (index.c:3250), reset after every
+    // checked tuple: the by-ref datums it holds are freed by the reset alone,
+    // so wholesale like the build/validate scans' contexts, not exact-accounting.
+    let mut eval_cx = ::mcx::MemoryContext::new_wholesale("IndexCheckExclusion");
     let mut slot = exectuples::make_tuple_table_slot(
-        mcx,
-        ::types_slot::TupleSlotKind::BufferHeapTuple,
-        Some(heap_relation.rd_att.clone()),
-    );
-    let mut existing_slot = exectuples::make_tuple_table_slot(
         mcx,
         ::types_slot::TupleSlotKind::BufferHeapTuple,
         Some(heap_relation.rd_att.clone()),
@@ -1097,7 +1111,8 @@ pub fn IndexCheckExclusion<'mcx>(
         flags,
     )?;
 
-    // C index.c IndexCheckExclusion: ExecPrepareQual runs before the scan.
+    // index.c:3257: a fresh ExecPrepareQual, even after the build scan's.
+    index_info.ii_PredicateState = None;
     prepare_index_predicate(mcx, index_info)?;
 
     let mut values = [Datum::null(); INDEX_MAX_KEYS as usize];
@@ -1130,7 +1145,6 @@ pub fn IndexCheckExclusion<'mcx>(
             true,
             CeoucWaitMode::Wait,
             false,
-            &mut existing_slot,
             None,
         )?;
         // index.c:3297 MemoryContextReset(econtext->ecxt_per_tuple_memory)
@@ -1153,11 +1167,6 @@ pub fn check_exclusion_constraint<'mcx>(
     isnull: &[bool],
     new_index: bool,
 ) -> PgResult<()> {
-    let mut existing_slot = exectuples::make_tuple_table_slot(
-        mcx,
-        ::types_slot::TupleSlotKind::BufferHeapTuple,
-        Some(heap_relation.rd_att.clone()),
-    );
     check_exclusion_or_unique_constraint(
         mcx,
         eval_mcx,
@@ -1170,7 +1179,6 @@ pub fn check_exclusion_constraint<'mcx>(
         new_index,
         CeoucWaitMode::Wait,
         false,
-        &mut existing_slot,
         None,
     )
     .map(|_| ())

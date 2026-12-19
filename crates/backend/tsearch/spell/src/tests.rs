@@ -4,14 +4,17 @@ use ::types_error::{PgResult, ERRCODE_CONFIG_FILE_ERROR};
 
 use crate::dict_ispell::{dispell_init, dispell_lexize, DictISpell};
 
-fn opts<'m>(mcx: Mcx<'m>, pairs: &[(&str, &str)]) -> PgVec<'m, (PgVec<'m, u8>, PgVec<'m, u8>)> {
+fn opts<'m>(
+    mcx: Mcx<'m>,
+    pairs: &[(&str, &str)],
+) -> PgVec<'m, (PgVec<'m, u8>, Option<PgVec<'m, u8>>)> {
     let mut v = PgVec::new_in(mcx);
     for (k, val) in pairs {
         let mut kb = PgVec::new_in(mcx);
         kb.extend_from_slice(k.as_bytes());
         let mut vb = PgVec::new_in(mcx);
         vb.extend_from_slice(val.as_bytes());
-        v.push((kb, vb));
+        v.push((kb, Some(vb)));
     }
     v
 }
@@ -210,9 +213,10 @@ fn mk_a_node_deep_affix_raises_54001_not_stack_overflow() {
     ::stack_depth::set_max_stack_depth(MAX_KB);
     ::stack_depth::assign_max_stack_depth(MAX_KB);
     let _ = ::stack_depth::set_stack_base();
-    // Production pairing: clamp the scaled budget to libtest's real 2 MiB
-    // thread stack so the deep recursion trips 54001, not SIGSEGV.
-    ::stack_depth::set_thread_stack_ceiling(2 << 20);
+    // Clamp the scaled budget well inside libtest's 2 MiB thread stack: the
+    // repl is capped at BUFSIZ bytes (1024 on macOS), so the budget must be
+    // small enough for that depth to trip 54001.
+    ::stack_depth::set_thread_stack_ceiling(512 << 10);
 
     // Old-ispell-format affix file with ONE suffix entry whose replacement
     // string is long: `repl` length == mk_a_node recursion depth.
@@ -462,4 +466,85 @@ fn regexec_failure_is_no_match_not_an_error() {
     assert!(!crate::normalize::regexec_applies(&RegexecResult::Failed(RegexFailure {
         message: "regular expression is too complex".to_string(),
     })));
+}
+
+// strtol: a positive magnitude of exactly 2^63 is ERANGE (LONG_MAX), not a
+// wrapped LONG_MIN; NISortDictionary then reports the alias as invalid.
+#[test]
+fn strtol_positive_two_to_the_63_overflows() {
+    assert_eq!(crate::strtol(b"9223372036854775808"), (i64::MAX, 19, false));
+    assert_eq!(crate::strtol(b"9223372036854775807"), (i64::MAX, 19, true));
+    assert_eq!(crate::strtol(b"-9223372036854775808"), (i64::MIN, 20, true));
+    assert_eq!(crate::strtol(b"-9223372036854775809"), (i64::MIN, 20, false));
+}
+
+// spell.c get_nextfield copies a field into a char[BUFSIZ]: an AF alias
+// whose flags run past BUFSIZ - 1 bytes loses its tail, so the flag there
+// never applies. Fixture: 'AF ' + 8191 'A' + 'B' (past BUFSIZ - 1 on every
+// platform's BUFSIZ, 1024 or 8192). Oracle: C 18.6 ts_lexize.
+#[test]
+fn affix_field_is_truncated_to_bufsiz() {
+    std::env::set_var(
+        "PGRUST_PGSHAREDIR",
+        format!("{}/fixtures", env!("CARGO_MANIFEST_DIR")),
+    );
+    let mcx = static_mcx();
+    let d = make_dict(mcx, "spell_b109_buf", "spell_b109_buf").unwrap();
+    assert_eq!(lexize(mcx, &d, "cats"), None);
+    assert_eq!(lexize(mcx, &d, "cat"), Some(vec!["cat".to_string()]));
+}
+
+// spell.h SPNodeData.affix is a 19-bit field: mkSPNode stores an alias
+// index modulo 2^19, so alias 524288 lands on the empty alias 0.
+#[test]
+fn spnode_affix_index_is_nineteen_bits() {
+    let mcx = static_mcx();
+    let leaf_affix = |alias: &[u8], naliases: usize| -> u32 {
+        let mut d = crate::IspellDict::new(mcx);
+        d.use_flag_aliases = true;
+        for i in 0..=naliases {
+            let mut v = PgVec::new_in(mcx);
+            if i == naliases {
+                v.extend_from_slice(b"B");
+            }
+            d.affix_data.push(v);
+        }
+        let mut word = PgVec::new_in(mcx);
+        word.extend_from_slice(b"cat");
+        let mut flag = PgVec::new_in(mcx);
+        flag.extend_from_slice(alias);
+        d.spell.push(crate::Spell { word, flag, affix: 0, len: 0 });
+        d.ni_sort_dictionary().unwrap();
+        let mut node = d.dictionary.unwrap();
+        let mut data = None;
+        for ch in b"cat" {
+            let nd = d.sp_arena[node].data.iter().find(|nd| nd.val == *ch).unwrap();
+            data = Some(*nd);
+            node = nd.node.unwrap_or(node);
+        }
+        let data = data.unwrap();
+        assert!(data.isword);
+        data.affix
+    };
+    assert_eq!(leaf_affix(b"5", 5), 5);
+    assert_eq!(leaf_affix(b"524287", 524287), 524287);
+    assert_eq!(leaf_affix(b"524288", 524288), 0);
+}
+
+#[test]
+fn duplicate_words_keep_pg_qsort_tie_order() {
+    fixtures_dir();
+    let mcx = static_mcx();
+    let d = make_dict(mcx, "spell_dup_onlyincompound", "spell_dup_onlyincompound").unwrap();
+    assert_eq!(lexize(mcx, &d, "foo"), Some(vec!["foo".to_string()]));
+}
+
+#[test]
+fn af_count_int_max_reports_wrapped_alloc_size() {
+    fixtures_dir();
+    let mcx = static_mcx();
+    let Err(e) = make_dict(mcx, "spell_dup_onlyincompound", "spell_af_intmax") else {
+        panic!("AF 2147483647 must fail");
+    };
+    assert_eq!(e, "invalid memory alloc request size 18446744056529682432");
 }

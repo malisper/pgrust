@@ -25,6 +25,7 @@ typcache_seams = { path = "../../backend/utils/cache/typcache_seams" }
 heaptuple = { path = "../../backend/access/common/heaptuple" }
 relation = { path = "../../backend/access/common/relation" }
 bufmgr = { path = "../../backend/storage/buffer/bufmgr" }
+read_stream = { path = "../../backend/storage/aio/read_stream" }
 bufmgr_seams = { path = "../../backend/storage/buffer/bufmgr_seams" }
 heapam = { path = "../../backend/access/heap/heapam" }
 heapam_visibility = { path = "../../backend/access/heap/heapam_visibility" }
@@ -38,5 +39,6 @@ xloginsert_seams = { path = "../../backend/access/transam/xloginsert_seams" }
 transam_xlog = { path = "../../backend/access/transam/transam_xlog" }
 varsup = { path = "../../backend/access/transam/varsup" }
 init_small = { path = "../../backend/utils/init/init_small" }
+elog = { path = "../../backend/utils/error/elog" }
 pg_class_seams = { path = "../../backend/catalog/pg_class_seams" }
 postgres_seams = { path = "../../backend/tcop/postgres_seams" }

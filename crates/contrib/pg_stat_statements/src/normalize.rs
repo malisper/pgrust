@@ -12,11 +12,13 @@ struct Loc {
 
 /// `generate_normalized_query` (returns the normalized text; query is the
 /// CleanQuerytext'd slice, query_loc its offset in the original string).
+use types_error::PgResult;
+
 pub(crate) fn generate_normalized_query(
     jstate: &queryjumble::JumbleState<'_>,
     query: &str,
     query_loc: i32,
-) -> String {
+) -> PgResult<String> {
     let mut locs: Vec<Loc> = jstate
         .clocations
         .iter()
@@ -28,10 +30,12 @@ pub(crate) fn generate_normalized_query(
         })
         .collect();
 
-    fill_in_constant_lengths(&mut locs, query, query_loc);
+    fill_in_constant_lengths(&mut locs, query, query_loc)?;
 
     let qbytes = query.as_bytes();
-    let mut norm = String::with_capacity(query.len() + locs.len() * 10);
+    let mut norm = String::new();
+    norm.try_reserve(query.len() + locs.len() * 10)
+        .map_err(|_| mcx::oom_named("pg_stat_statements", query.len() + locs.len() * 10))?;
     let mut quer_loc = 0usize; // source byte position
     let mut last_off = 0usize;
     let mut last_tok_len = 0usize;
@@ -73,11 +77,11 @@ pub(crate) fn generate_normalized_query(
     }
 
     norm.push_str(core::str::from_utf8(&qbytes[quer_loc..]).unwrap());
-    norm
+    Ok(norm)
 }
 
 /// `fill_in_constant_lengths`.
-fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) {
+fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) -> PgResult<()> {
     locs.sort_by_key(|l| l.location);
 
     let ctx = mcx::MemoryContext::new("pgss normalize");
@@ -86,7 +90,6 @@ fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) {
         // C: we don't want to re-emit any escape string warnings.
         escape_string_warning: false,
         encoding: mbutils::GetDatabaseEncoding(),
-        client_encoding: mbutils::GetDatabaseEncoding(),
         ..scan_fgram::ScannerSettings::default()
     };
     let mut scanner = scan_fgram::Scanner::new(query.as_bytes(), mcx, settings);
@@ -108,10 +111,7 @@ fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) {
             break;
         }
         loop {
-            let tok = match scanner.core_yylex(&mut lval, &mut lloc) {
-                Ok(t) => t,
-                Err(_) => 0,
-            };
+            let tok = scanner.core_yylex(&mut lval, &mut lloc)?;
             if tok == 0 {
                 eof = true;
                 break;
@@ -120,10 +120,7 @@ fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) {
                 if query.as_bytes().get(loc as usize) == Some(&b'-') {
                     // Negative constant: the '-' and the value are replaced
                     // as one token pair (C keeps the minus in the $n span).
-                    let tok = match scanner.core_yylex(&mut lval, &mut lloc) {
-                        Ok(t) => t,
-                        Err(_) => 0,
-                    };
+                    let tok = scanner.core_yylex(&mut lval, &mut lloc)?;
                     if tok == 0 {
                         eof = true;
                         break;
@@ -135,4 +132,5 @@ fn fill_in_constant_lengths(locs: &mut [Loc], query: &str, query_loc: i32) {
             }
         }
     }
+    Ok(())
 }

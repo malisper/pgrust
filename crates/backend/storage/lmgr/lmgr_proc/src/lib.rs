@@ -18,7 +18,7 @@ use types_storage::lock::{DeadLockState, DEFAULT_LOCKMETHOD, USER_LOCKMETHOD};
 use types_storage::storage::{
     pg_atomic_uint32, proclist_head, proclist_node, FreeListId, LWLockWaitList, PGPROC, PROC_HDR,
     Spinlock, SyncCell, XidCacheStatus, FP_LOCK_GROUPS_PER_BACKEND_MAX, FP_LOCK_SLOTS_PER_GROUP,
-    LWTRANCHE_LOCK_FASTPATH, NUM_AUXILIARY_PROCS, NUM_LOCK_PARTITIONS, NUM_SPECIAL_WORKER_PROCS,
+    LWTRANCHE_LOCK_FASTPATH, NUM_LOCK_PARTITIONS, NUM_SPECIAL_WORKER_PROCS,
     PROC_IS_AUTOVACUUM, PROC_WAIT_STATUS_OK,
 };
 use types_storage::waiteventset::{WL_EXIT_ON_PM_DEATH, WL_LATCH_SET};
@@ -39,6 +39,12 @@ pub struct ProcGlobalConfig {
 
 static PROC_GLOBAL: OnceLock<&'static PROC_HDR> = OnceLock::new();
 static PROC_CONFIG: OnceLock<ProcGlobalConfig> = OnceLock::new();
+mod bgw_reserve;
+pub use bgw_reserve::{
+    adopt_bgworker_reservation, release_bgworker_reservation, reserve_bgworker_proc,
+    unreserve_bgworker_proc,
+};
+
 static ProcStructLock: Spinlock = Spinlock::new();
 
 thread_local! {
@@ -284,19 +290,27 @@ const fn maxalign(len: usize) -> usize {
 fn total_procs(cfg: &ProcGlobalConfig) -> PgResult<usize> {
     shmem_seams::add_size::call(
         g::MaxBackends() as usize,
-        shmem_seams::add_size::call(NUM_AUXILIARY_PROCS as usize, cfg.max_prepared_xacts as usize)?,
+        shmem_seams::add_size::call(g::NumAuxiliaryProcs() as usize, cfg.max_prepared_xacts as usize)?,
     )
 }
 
-fn PGProcShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
-    let per_proc = core::mem::size_of::<PGPROC>()
-        + core::mem::size_of::<pg_atomic_uint32>()
-        + core::mem::size_of::<SyncCell<XidCacheStatus>>()
-        + 1;
+// C 18.6 LP64 sizeof(PROC_HDR), sizeof(PGPROC) and sizeof(slock_t) (int on
+// ARM, char elsewhere): the ShmemIndex rows proc.c:221-380 carves are sized
+// as C sizes them; the live structures are this crate's statics.
+pub const C_SIZEOF_PROC_HDR: usize = 128;
+const C_SIZEOF_PGPROC: usize = 832;
+pub const C_SIZEOF_SLOCK_T: usize = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) {
+    4
+} else {
+    1
+};
+
+pub fn PGProcShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
+    let per_proc = C_SIZEOF_PGPROC + 4 + 2 + 1;
     shmem_seams::mul_size::call(total_procs(cfg)?, per_proc)
 }
 
-fn FastPathLockShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
+pub fn FastPathLockShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
     let groups = cfg.fastpath_lock_groups_per_backend as usize;
     let bits = maxalign(groups * core::mem::size_of::<u64>());
     let relids = maxalign(groups * FP_LOCK_SLOTS_PER_GROUP as usize * core::mem::size_of::<u32>());
@@ -304,13 +318,13 @@ fn FastPathLockShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
 }
 
 pub fn ProcGlobalShmemSize(cfg: &ProcGlobalConfig) -> PgResult<usize> {
-    let size = core::mem::size_of::<PROC_HDR>() + core::mem::size_of::<Spinlock>();
+    let size = C_SIZEOF_PROC_HDR + C_SIZEOF_SLOCK_T;
     let size = shmem_seams::add_size::call(size, PGProcShmemSize(cfg)?)?;
     shmem_seams::add_size::call(size, FastPathLockShmemSize(cfg)?)
 }
 
 pub fn ProcGlobalSemas() -> i32 {
-    g::MaxBackends() + NUM_AUXILIARY_PROCS
+    g::MaxBackends() + g::NumAuxiliaryProcs()
 }
 
 pub fn InitProcGlobal(cfg: &ProcGlobalConfig) {
@@ -333,7 +347,7 @@ pub fn InitProcGlobal(cfg: &ProcGlobalConfig) {
     let groups = cfg.fastpath_lock_groups_per_backend;
     assert!(groups >= 1 && groups <= FP_LOCK_GROUPS_PER_BACKEND_MAX);
 
-    let total = max_backends + NUM_AUXILIARY_PROCS + cfg.max_prepared_xacts;
+    let total = max_backends + g::NumAuxiliaryProcs() + cfg.max_prepared_xacts;
     let slots_per_backend = groups * FP_LOCK_SLOTS_PER_GROUP;
 
     let fp_bits: &'static [SyncCell<u64>] = (0..total as usize * groups as usize)
@@ -366,7 +380,7 @@ pub fn InitProcGlobal(cfg: &ProcGlobalConfig) {
         };
 
         // Prepared-xact dummy PGPROCs never run: no sema/latch/fpInfoLock.
-        if i < max_backends + NUM_AUXILIARY_PROCS {
+        if i < max_backends + g::NumAuxiliaryProcs() {
             pg_sema_seams::pg_semaphore_create::call(i);
             // InitSharedLatch + LWLockInitialize(fpInfoLock, LOCK_FASTPATH).
             proc.procLatch.is_shared.store(true, Relaxed);
@@ -417,7 +431,7 @@ pub fn InitProcGlobal(cfg: &ProcGlobalConfig) {
         .collect::<Vec<_>>()
         .leak();
     // XXX (as C): allProcCount excludes prepared xacts.
-    hdr.allProcCount = (max_backends + NUM_AUXILIARY_PROCS) as u32;
+    hdr.allProcCount = (max_backends + g::NumAuxiliaryProcs()) as u32;
     hdr.fpLockGroupsPerBackend = groups as u32;
     // SAFETY: [PSL] exclusive during single-threaded InitProcGlobal.
     unsafe { hdr.spins_per_delay.set(DEFAULT_SPINS_PER_DELAY) };
@@ -446,14 +460,17 @@ pub fn ProcGlobalResetAfterCrash() {
     let hdr = ProcGlobal();
     let cfg = PROC_CONFIG.get().expect("InitProcGlobal has not run");
     let max_backends = g::MaxBackends();
-    let runnable = (max_backends + NUM_AUXILIARY_PROCS) as usize;
+    let runnable = (max_backends + g::NumAuxiliaryProcs()) as usize;
     assert_eq!(
         hdr.allProcs.len(),
-        (max_backends + NUM_AUXILIARY_PROCS + cfg.max_prepared_xacts) as usize
+        (max_backends + g::NumAuxiliaryProcs() + cfg.max_prepared_xacts) as usize
     );
 
     let groups = hdr.fpLockGroupsPerBackend as usize;
     for (i, proc) in hdr.allProcs.iter().enumerate() {
+        // C8 move 6 (D2953): a backend that died in the crash cycle never reached ProcKill's unbind; the ledger unbinds its
+        // slot now (no memory freed): a 'crashed' owner-end row, its net on UNBOUND, its pool reservations dropped
+        memledger::unbind_dead(i as u32);
         // SAFETY: [PSL]/[PART] links; exclusive during crash reset (all children dead).
         unsafe { proc.links.set(proclist_node::detached()) };
         proc.waitStatus.store(PROC_WAIT_STATUS_OK, Relaxed);
@@ -586,7 +603,7 @@ pub fn ProcGlobalResetAfterCrash() {
 }
 
 pub fn AuxiliaryProcsBase() -> ProcNumber {
-    ProcGlobal().allProcCount as ProcNumber - NUM_AUXILIARY_PROCS
+    ProcGlobal().allProcCount as ProcNumber - g::NumAuxiliaryProcs()
 }
 
 pub fn PreparedXactProcsBase() -> ProcNumber {
@@ -614,6 +631,14 @@ fn init_my_proc_common(proc: &PGPROC, vxid_procno: ProcNumber) {
     proc.statusFlags.store(0, Relaxed);
     proc.lwWaiting.store(LW_WS_NOT_WAITING, Relaxed);
     proc.lwWaitMode.store(0, Relaxed);
+    // C's FastPathLocalUseCounts (lock.c:176) is a process-local static, so
+    // a new backend starts at zero whatever the slot's last owner left.
+    // SAFETY: [FPL] fpUseCounts; proc exclusively owned by the initializing thread.
+    unsafe {
+        for count in proc.fp_use_counts(ProcGlobal().fpLockGroupsPerBackend as usize) {
+            count.set(0);
+        }
+    }
     // SAFETY: [PART] waitLock; proc exclusively owned by the initializing thread.
     unsafe { proc.waitLock.set(core::ptr::null_mut()) };
     // SAFETY: [PART] waitProcLock; proc exclusively owned by the initializing thread.
@@ -690,6 +715,9 @@ pub fn InitProcess(backend_type: BackendType) -> PgResult<()> {
         plist_pop_head(hdr, freelist(hdr, list_id), links_of)
     };
     ProcStructLock.unlock();
+    if popped.is_some() && matches!(list_id, FreeListId::Bgworker) {
+        release_bgworker_reservation();
+    }
 
     let procno = match popped {
         Some(procno) => procno,
@@ -733,6 +761,8 @@ pub fn InitProcess(backend_type: BackendType) -> PgResult<()> {
 
     MY_PROC.set(procno);
     g::SetMyProcNumber(procno);
+    // G1-A: from here the thread's memory is this backend's account
+    memledger::bind_backend(procno as u32, g::MyProcPid() as u32);
     let proc = &hdr.allProcs[procno as usize];
     // SAFETY: [PSL] procgloballist fixed at InitProcGlobal.
     debug_assert_eq!(unsafe { proc.procgloballist.get() }, Some(list_id));
@@ -868,7 +898,7 @@ pub fn InitAuxiliaryProcess() -> PgResult<()> {
     // SAFETY: [PSL] spins_per_delay read under ProcStructLock.
     s_lock_seams::set_spins_per_delay::call(unsafe { hdr.spins_per_delay.get() });
     let mut claimed = None;
-    for proctype in 0..NUM_AUXILIARY_PROCS {
+    for proctype in 0..g::NumAuxiliaryProcs() {
         let auxproc = &hdr.allProcs[(aux_base + proctype) as usize];
         if auxproc.pid.load(Relaxed) == 0 {
             auxproc.pid.store(g::MyProcPid(), Relaxed);
@@ -887,6 +917,7 @@ pub fn InitAuxiliaryProcess() -> PgResult<()> {
     let procno = aux_base + proctype;
     MY_PROC.set(procno);
     g::SetMyProcNumber(procno);
+    memledger::bind_backend(procno as u32, g::MyProcPid() as u32);
     let proc = &hdr.allProcs[procno as usize];
 
     init_my_proc_common(proc, INVALID_PROC_NUMBER);
@@ -1133,6 +1164,10 @@ pub fn KillRetainedProc() {
 
     MY_PROC.set(INVALID_PROC_NUMBER);
     g::SetMyProcNumber(INVALID_PROC_NUMBER);
+    // D4749: the copy of the last interrupt-raised error (init_small LAST_INTERRUPT) goes while the thread still charges the
+    // session's account: kept past here, nothing freed it at the thread's exit and its bytes stayed on UNBOUND
+    g::ForgetInterruptRaised();
+    memledger::unbind_backend();
 
     // Push gate (mirrors ProcKill's tail): a proc still linked into a lock
     // group after a FAILED detach must not be freelisted — a linked slot
@@ -1443,6 +1478,10 @@ pub fn ProcKill(_code: i32, _arg: usize) {
 
     MY_PROC.set(INVALID_PROC_NUMBER);
     g::SetMyProcNumber(INVALID_PROC_NUMBER);
+    // D4749: the copy of the last interrupt-raised error (init_small LAST_INTERRUPT) goes while the thread still charges the
+    // session's account: kept past here, nothing freed it at the thread's exit and its bytes stayed on UNBOUND
+    g::ForgetInterruptRaised();
+    memledger::unbind_backend();
     latch_seams::disown_latch::call(&proc.procLatch);
 
     proc.vxid.procNumber.store(INVALID_PROC_NUMBER, Relaxed);
@@ -1579,7 +1618,7 @@ pub fn LeaveLockGroup() {
 pub fn AuxiliaryProcKill(_code: i32, arg: usize) {
     let hdr = ProcGlobal();
     let proctype = arg as ProcNumber;
-    debug_assert!(proctype >= 0 && proctype < NUM_AUXILIARY_PROCS);
+    debug_assert!(proctype >= 0 && proctype < g::NumAuxiliaryProcs());
     let procno = my_proc_required();
     let proc = GetPGProcByNumber(procno);
 
@@ -1599,6 +1638,10 @@ pub fn AuxiliaryProcKill(_code: i32, arg: usize) {
 
     MY_PROC.set(INVALID_PROC_NUMBER);
     g::SetMyProcNumber(INVALID_PROC_NUMBER);
+    // D4749: the copy of the last interrupt-raised error (init_small LAST_INTERRUPT) goes while the thread still charges the
+    // session's account: kept past here, nothing freed it at the thread's exit and its bytes stayed on UNBOUND
+    g::ForgetInterruptRaised();
+    memledger::unbind_backend();
     latch_seams::disown_latch::call(&proc.procLatch);
 
     spin_acquire(&ProcStructLock);
@@ -1621,7 +1664,7 @@ pub fn AuxiliaryPidGetProc(pid: i32) -> Option<ProcNumber> {
     }
     let hdr = ProcGlobal();
     let aux_base = AuxiliaryProcsBase();
-    (0..NUM_AUXILIARY_PROCS)
+    (0..g::NumAuxiliaryProcs())
         .map(|i| aux_base + i)
         .find(|&procno| hdr.allProcs[procno as usize].pid.load(Relaxed) == pid)
 }

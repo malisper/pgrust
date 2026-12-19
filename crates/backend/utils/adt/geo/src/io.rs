@@ -28,11 +28,8 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
-    fn new(s: &'a str) -> Self {
-        Cursor {
-            bytes: s.as_bytes(),
-            pos: 0,
-        }
+    fn new(s: &'a [u8]) -> Self {
+        Cursor { bytes: s, pos: 0 }
     }
 
     #[inline]
@@ -84,10 +81,28 @@ impl<'a> Cursor<'a> {
         self.cur() == 0
     }
 
+    // The slice single_decode hands float8in_internal.  C hands strtod a
+    // pointer into the literal and strtod touches only the number token, so
+    // the slice is bounded the same way: leading isspace, then ASCII bytes
+    // that are neither isspace nor the pair delimiter (strtod's decimal, hex
+    // and inf/nan(...) forms never consume ',' or a non-ASCII byte), then the
+    // trailing isspace float8in_internal reports as consumed.  Validating the
+    // whole remaining literal as UTF-8 here instead made every point cost the
+    // rest of the string: a multi-million-point path parsed quadratically.
     #[inline]
     fn tail(&self) -> &'a str {
-        // ASCII-only consumption keeps pos on a char boundary.
-        core::str::from_utf8(&self.bytes[self.pos.min(self.bytes.len())..]).unwrap_or("")
+        let start = self.pos.min(self.bytes.len());
+        let mut end = self.ws_end(start);
+        while end < self.bytes.len() {
+            let b = self.bytes[end];
+            if !b.is_ascii() || isspace_c_locale(b) || b == DELIM {
+                break;
+            }
+            end += 1;
+        }
+        end = self.ws_end(end);
+        // Every byte in start..end is ASCII, so the check cannot fail.
+        core::str::from_utf8(&self.bytes[start..end]).unwrap_or_default()
     }
 
     // C `strrchr(str, c) == str`: the last occurrence of c is the current byte.
@@ -106,7 +121,7 @@ impl<'a> Cursor<'a> {
 fn single_decode(
     cur: &mut Cursor,
     type_name: &str,
-    orig_string: &str,
+    orig_string: &[u8],
     escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<f64> {
     let tail = cur.tail();
@@ -125,7 +140,7 @@ fn pair_decode(
     cur: &mut Cursor,
     report_endptr: bool,
     type_name: &str,
-    orig_string: &str,
+    orig_string: &[u8],
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<(f64, f64)> {
     cur.skip_ws();
@@ -170,7 +185,7 @@ fn path_decode(
     mut put: impl FnMut(usize, Point),
     report_endptr: bool,
     type_name: &str,
-    orig_string: &str,
+    orig_string: &[u8],
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<bool> {
     let mut depth = 0i32;
@@ -220,8 +235,8 @@ fn path_decode(
     Ok(isopen)
 }
 
-fn pair_count(s: &str, delim: u8) -> i32 {
-    let ndelim = s.bytes().filter(|&b| b == delim).count() as i32;
+fn pair_count(s: &[u8], delim: u8) -> i32 {
+    let ndelim = s.iter().filter(|&&b| b == delim).count() as i32;
     if ndelim % 2 != 0 {
         (ndelim + 1) / 2
     } else {
@@ -306,7 +321,11 @@ pub fn check_points_overflow(
     ::mcx::check_alloc_size(size as usize)
 }
 
-pub fn point_in(str: &str, escontext: Option<&mut SoftErrorContext>) -> PgResult<Point> {
+pub fn point_in(
+    str: impl AsRef<[u8]>,
+    escontext: Option<&mut SoftErrorContext>,
+) -> PgResult<Point> {
+    let str = str.as_ref();
     let mut cur = Cursor::new(str);
     let (x, y) = pair_decode(&mut cur, false, "point", str, escontext)?;
     Ok(Point { x, y })
@@ -319,7 +338,11 @@ pub fn point_out(pt: &Point, out: &mut Vec<u8>) {
     path_encode(PathDelim::None, &one, out).expect("fixed-size geo output is below MaxAllocSize");
 }
 
-pub fn box_in(str: &str, mut escontext: Option<&mut SoftErrorContext>) -> PgResult<BOX> {
+pub fn box_in(
+    str: impl AsRef<[u8]>,
+    mut escontext: Option<&mut SoftErrorContext>,
+) -> PgResult<BOX> {
+    let str = str.as_ref();
     let mut cur = Cursor::new(str);
     let mut corners = [Point::default(); 2];
     path_decode(
@@ -358,7 +381,7 @@ pub fn box_out(b: &BOX, out: &mut Vec<u8>) {
 
 fn line_decode(
     cur: &mut Cursor,
-    str: &str,
+    str: &[u8],
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<LINE> {
     let a = single_decode(cur, "line", str, escontext.as_deref_mut())?;
@@ -394,7 +417,11 @@ fn invalid_line_spec(msg: &str) -> PgError {
     PgError::error(msg).with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
 }
 
-pub fn line_in(str: &str, mut escontext: Option<&mut SoftErrorContext>) -> PgResult<LINE> {
+pub fn line_in(
+    str: impl AsRef<[u8]>,
+    mut escontext: Option<&mut SoftErrorContext>,
+) -> PgResult<LINE> {
+    let str = str.as_ref();
     let mut cur = Cursor::new(str);
     cur.skip_ws();
     if cur.cur() == LDELIM_L {
@@ -449,7 +476,11 @@ pub fn line_out(line: &LINE, out: &mut Vec<u8>) {
     out.push(RDELIM_L);
 }
 
-pub fn lseg_in(str: &str, mut escontext: Option<&mut SoftErrorContext>) -> PgResult<LSEG> {
+pub fn lseg_in(
+    str: impl AsRef<[u8]>,
+    mut escontext: Option<&mut SoftErrorContext>,
+) -> PgResult<LSEG> {
+    let str = str.as_ref();
     let mut cur = Cursor::new(str);
     let mut pts = [Point::default(); 2];
     path_decode(
@@ -559,9 +590,10 @@ fn poly_image_impl<'m>(
 
 pub fn path_in<'m>(
     mcx: Mcx<'m>,
-    str: &str,
+    str: impl AsRef<[u8]>,
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<Varlena<'m>> {
+    let str = str.as_ref();
     let npts = pair_count(str, DELIM);
     if npts <= 0 {
         let e = ereturn(escontext, (), invalid_input("path", str));
@@ -630,9 +662,10 @@ pub fn path_out(path: &PathRef<'_>, out: &mut Vec<u8>) -> PgResult<()> {
 
 pub fn poly_in<'m>(
     mcx: Mcx<'m>,
-    str: &str,
+    str: impl AsRef<[u8]>,
     mut escontext: Option<&mut SoftErrorContext>,
 ) -> PgResult<Varlena<'m>> {
+    let str = str.as_ref();
     let npts = pair_count(str, DELIM);
     if npts <= 0 {
         let e = ereturn(escontext, (), invalid_input("polygon", str));
@@ -669,7 +702,11 @@ pub fn poly_out(poly: &PolyRef<'_>, out: &mut Vec<u8>) -> PgResult<()> {
     path_encode(PathDelim::Closed, poly, out)
 }
 
-pub fn circle_in(str: &str, mut escontext: Option<&mut SoftErrorContext>) -> PgResult<CIRCLE> {
+pub fn circle_in(
+    str: impl AsRef<[u8]>,
+    mut escontext: Option<&mut SoftErrorContext>,
+) -> PgResult<CIRCLE> {
+    let str = str.as_ref();
     let mut cur = Cursor::new(str);
     let mut depth = 0i32;
 

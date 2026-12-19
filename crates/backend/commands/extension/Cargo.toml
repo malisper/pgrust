@@ -51,7 +51,6 @@ pg_path = { path = "../../../port/pg_path" }
 fmgr_seams = { path = "../../utils/fmgr/fmgr_seams" }
 funcapi = { path = "../../utils/fmgr/funcapi" }
 arrayfuncs = { path = "../../utils/adt/arrayfuncs" }
-parser_seams = { path = "../../parser/parser_seams" }
 analyze_seams = { path = "../../parser/analyze_seams" }
 rewrite_handler_seams = { path = "../../rewrite/rewrite_handler_seams" }
 planner_seams = { path = "../../optimizer/plan/planner_seams" }
@@ -60,8 +59,11 @@ utility_seams = { path = "../../tcop/utility_seams" }
 schemacmds = { path = "../schemacmds" }
 commands_comment = { path = "../comment" }
 explain = { path = "../explain" }
+commands_define = { path = "../commands_define" }
+parser_small1 = { path = "../../parser/parser_small1" }
 extension_seams = { path = "../extension_seams" }
 objectaddress_seams = { path = "../../catalog/objectaddress_seams" }
 objectaccess = { path = "../../catalog/objectaccess" }
+postgres = { path = "../../tcop/postgres" }
 adt_quote = { path = "../../utils/adt/quote" }
 format_type = { path = "../../utils/adt/format_type" }

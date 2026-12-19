@@ -103,3 +103,16 @@ fn non_utf8_names_are_lookup_failures() {
     assert_eq!(err.sqlstate(), types_error::ERRCODE_UNDEFINED_OBJECT);
     assert_eq!(err.message(), "tablespace \"\u{FFFD}\" does not exist");
 }
+
+#[test]
+fn errors_quote_raw_input_bytes() {
+    let e = pg_size_bytes(b"1 x\xff".as_slice()).unwrap_err();
+    assert_eq!(e.message_raw.as_deref(), Some(b"invalid size: \"1 x\xff\"".as_slice()));
+    assert_eq!(e.detail_raw.as_deref(), Some(b"Invalid size unit: \"x\xff\".".as_slice()));
+    let e = pg_size_bytes(b"\xff".as_slice()).unwrap_err();
+    assert_eq!(e.message_raw.as_deref(), Some(b"invalid size: \"\xff\"".as_slice()));
+    assert!(e.detail_raw.is_none());
+    let e = pg_size_bytes("1 xB").unwrap_err();
+    assert!(e.message_raw.is_none());
+    assert_eq!(e.detail(), Some("Invalid size unit: \"xB\"."));
+}

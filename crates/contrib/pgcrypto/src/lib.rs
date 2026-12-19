@@ -1,4 +1,4 @@
-
+mod settings;
 mod cipher;
 mod crypt;
 mod hashing;
@@ -243,7 +243,7 @@ fn fc_pg_random_bytes(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> Pg
 
 // pgcrypto.c:471 pg_random_bytes: px_THROW_ERROR(PXE_NO_RANDOM).
 fn random_bytes(len: usize) -> PgResult<Vec<u8>> {
-    let mut buf = vec![0u8; len];
+    let mut buf = ::mcx::std_vec_from_elem("pgcrypto", 0u8, len)?;
     if !pgp::consts::fill_random(&mut buf) {
         return Err(px_msg(pgp::consts::NO_RANDOM));
     }
@@ -281,7 +281,7 @@ fn pgp_notice(msg: &str) {
 // arm — mis-states the code on every px-throwing path (dearmor,
 // pgp_armor_headers, and the four pgp sym/pub wrappers).
 fn px_msg(msg: &str) -> Box<PgError> {
-    let sqlstate = if msg == pgp::consts::NO_RANDOM {
+    let sqlstate = if msg == pgp::consts::NO_RANDOM || msg.starts_with(pgp::decrypt::ALLOC_SIZE_ERROR) {
         ERRCODE_INTERNAL_ERROR
     } else {
         ERRCODE_EXTERNAL_ROUTINE_INVOCATION_EXCEPTION
@@ -295,7 +295,7 @@ fn opt_arg_bytes(fcinfo: &Fcinfo, i: usize) -> PgResult<Option<Vec<u8>>> {
     }
     // SAFETY: arg present and non-null per the guard above.
     let img = unsafe { fcinfo.arg_varlena_packed(i)? };
-    Ok(Some(img.data().to_vec()))
+    Ok(Some(::mcx::std_vec_from_slice("pgcrypto", &img.data())?))
 }
 
 // pgp-pgsql.c:76 convert_from_utf8 / :92 convert_to_utf8.
@@ -319,6 +319,35 @@ fn encrypt_input(data: Vec<u8>, args: Option<&[u8]>, is_text: bool) -> PgResult<
     }
 }
 
+// pgp-pgsql.c:388 encrypt_internal: init_work parses the args before the
+// output MBuf is sized from the input.
+fn encrypt_setup(data: Vec<u8>, args: Option<&[u8]>, is_text: bool) -> PgResult<(Vec<u8>, usize)> {
+    pgp::validate_args(args).map_err(|e| px_msg(&e))?;
+    let data = encrypt_input(data, args, is_text)?;
+    let cap = mbuf_create(data.len(), 128)?;
+    Ok((data, cap))
+}
+
+// mbuf.c:37 STEP / :79 prepare_room. pgp-pgsql.c:400 encrypt_internal and
+// :479 decrypt_internal palloc the output MBuf at VARSIZE_ANY(data) + slack
+// before the first packet is read (mcxt.c:1180 refuses > MaxAllocSize), and
+// the writer's <= ENCBUF blocks grow it by 2*STEP at a time.
+const MBUF_STEP: usize = 16 * 1024;
+
+fn mbuf_create(input_len: usize, slack: usize) -> PgResult<usize> {
+    let len = input_len + datum::VARHDRSZ + slack;
+    mcx::check_alloc_size(len)?;
+    Ok(len)
+}
+
+fn mbuf_room(mut cap: usize, need: usize) -> PgResult<()> {
+    while cap < need {
+        cap += 2 * MBUF_STEP;
+        mcx::check_alloc_size(cap)?;
+    }
+    Ok(())
+}
+
 // pgp-pgsql.c:537 decrypt_internal: a 'u' literal comes back from UTF-8
 // before the text wrapper's pg_verifymbstr (pgp-pgsql.c:627).
 fn decrypt_output(fcinfo: &mut Fcinfo, out: pgp::DecryptOutput, need_text: bool) -> PgResult<Datum> {
@@ -338,18 +367,21 @@ fn decrypt_output(fcinfo: &mut Fcinfo, out: pgp::DecryptOutput, need_text: bool)
 fn pgp_sym_encrypt(fcinfo: &mut Fcinfo, is_text: bool) -> PgResult<Datum> {
     // SAFETY: strict on arg0/arg1 (data, key); arg2 (args) optional/nullable.
     let (data, key) = unsafe { (fcinfo.arg_varlena_packed(0)?, fcinfo.arg_varlena_packed(1)?) };
-    let (data, key) = (data.data().to_vec(), key.data().to_vec());
+    let (data, key) = (::mcx::std_vec_from_slice("pgcrypto", &data.data())?, key.data().to_vec());
     let args = opt_arg_bytes(fcinfo, 2)?;
-    let data = encrypt_input(data, args.as_deref(), is_text)?;
+    let (data, cap) = encrypt_setup(data, args.as_deref(), is_text)?;
     let out = pgp::sym_encrypt(&data, &key, args.as_deref(), is_text).map_err(|e| px_msg(&e))?;
+    mbuf_room(cap, out.len() + datum::VARHDRSZ)?;
     bytea_result(fcinfo, &out)
 }
 
 fn pgp_sym_decrypt(fcinfo: &mut Fcinfo, need_text: bool) -> PgResult<Datum> {
     // SAFETY: strict on arg0/arg1 (data, key); arg2 (args) optional/nullable.
     let (data, key) = unsafe { (fcinfo.arg_varlena_packed(0)?, fcinfo.arg_varlena_packed(1)?) };
-    let (data, key) = (data.data().to_vec(), key.data().to_vec());
+    let (data, key) = (::mcx::std_vec_from_slice("pgcrypto", &data.data())?, key.data().to_vec());
     let args = opt_arg_bytes(fcinfo, 2)?;
+    pgp::validate_args(args.as_deref()).map_err(|e| px_msg(&e))?;
+    mbuf_create(data.len(), 2048)?;
     match pgp::sym_decrypt(&data, &key, args.as_deref(), need_text) {
         Ok(out) => decrypt_output(fcinfo, out, need_text),
         Err(e) => {
@@ -364,19 +396,27 @@ fn pgp_sym_decrypt(fcinfo: &mut Fcinfo, need_text: bool) -> PgResult<Datum> {
 fn pgp_pub_encrypt(fcinfo: &mut Fcinfo, is_text: bool) -> PgResult<Datum> {
     // SAFETY: strict on arg0/arg1 (data, key); arg2 (args) optional/nullable.
     let (data, key) = unsafe { (fcinfo.arg_varlena_packed(0)?, fcinfo.arg_varlena_packed(1)?) };
-    let (data, key) = (data.data().to_vec(), key.data().to_vec());
+    let (data, key) = (::mcx::std_vec_from_slice("pgcrypto", &data.data())?, key.data().to_vec());
     let args = opt_arg_bytes(fcinfo, 2)?;
-    let data = encrypt_input(data, args.as_deref(), is_text)?;
-    let out = pgp::pub_encrypt(&data, &key, args.as_deref(), is_text).map_err(|e| px_msg(&e))?;
+    let (data, cap) = encrypt_setup(data, args.as_deref(), is_text)?;
+    let out = pgp::pub_encrypt(&data, &key, args.as_deref(), is_text).map_err(|e| {
+        for n in &e.notices {
+            pgp_notice(n);
+        }
+        px_msg(&e.message)
+    })?;
+    mbuf_room(cap, out.len() + datum::VARHDRSZ)?;
     bytea_result(fcinfo, &out)
 }
 
 fn pgp_pub_decrypt(fcinfo: &mut Fcinfo, need_text: bool) -> PgResult<Datum> {
     // SAFETY: strict on arg0/arg1 (msg, seckey); arg2 psw, arg3 args optional.
     let (data, key) = unsafe { (fcinfo.arg_varlena_packed(0)?, fcinfo.arg_varlena_packed(1)?) };
-    let (data, key) = (data.data().to_vec(), key.data().to_vec());
+    let (data, key) = (::mcx::std_vec_from_slice("pgcrypto", &data.data())?, key.data().to_vec());
     let psw = opt_arg_bytes(fcinfo, 2)?;
     let args = opt_arg_bytes(fcinfo, 3)?;
+    pgp::validate_args(args.as_deref()).map_err(|e| px_msg(&e))?;
+    mbuf_create(data.len(), 2048)?;
     match pgp::pub_decrypt(&data, &key, psw.as_deref(), args.as_deref(), need_text) {
         Ok(out) => decrypt_output(fcinfo, out, need_text),
         Err(e) => {
@@ -423,7 +463,7 @@ fn fc_pgp_key_id_w(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<D
 
 fn fc_pg_armor(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     // SAFETY: strict fn — arg0 bytea; arg1/arg2 text[] when present.
-    let data = unsafe { fcinfo.arg_varlena_packed(0)? }.data().to_vec();
+    let data = ::mcx::std_vec_from_slice("pgcrypto", &unsafe { fcinfo.arg_varlena_packed(0)? }.data())?;
     let (keys, values) = if fcinfo.nargs() == 3 {
         let scratch = mcx::MemoryContext::new("pgp_armor headers");
         // SAFETY: strict fn — args non-null.
@@ -433,6 +473,10 @@ fn fc_pg_armor(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum
     } else {
         (Vec::new(), Vec::new())
     };
+    // pgp-armor.c:222: the base64 estimate is enlargeStringInfo'd after the
+    // header lines, so past MaxAllocSize the error is stringinfo.c's 54000.
+    let hdr_len = pgp::armor::armor_header_len(&keys, &values);
+    stringinfo::enlarge_target(hdr_len, hdr_len, pgp::armor::base64_enc_len(data.len()))?;
     let out = pgp::armor::armor_encode(&data, &keys, &values);
     bytea_result(fcinfo, &out)
 }
@@ -446,7 +490,7 @@ fn fc_pg_dearmor(_f: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Dat
 
 fn fc_pgp_armor_headers(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     // SAFETY: strict fn — arg0 text.
-    let data = unsafe { fcinfo.arg_varlena_packed(0)? }.data().to_vec();
+    let data = ::mcx::std_vec_from_slice("pgcrypto", &unsafe { fcinfo.arg_varlena_packed(0)? }.data())?;
     let headers = pgp::armor::extract_armor_headers(&data).map_err(|e| match e {
         pgp::armor::ArmorError::Corrupt => px_msg(pgp::armor::CORRUPT_ARMOR),
         pgp::armor::ArmorError::Pg(e) => e,
@@ -480,12 +524,12 @@ unsafe fn array_image(fcinfo: &Fcinfo, i: usize) -> PgResult<Vec<u8>> {
     if v.is_short() {
         let d = v.data();
         let total = 4 + d.len();
-        let mut buf = Vec::with_capacity(total);
+        let mut buf = ::mcx::std_vec_with_capacity("pgcrypto", total)?;
         buf.extend_from_slice(&types_tuple::varatt::set_varsize_4b_word(total as u32).to_ne_bytes());
         buf.extend_from_slice(d);
         Ok(buf)
     } else {
-        Ok(v.image().to_vec())
+        Ok(::mcx::std_vec_from_slice("pgcrypto", &v.image())?)
     }
 }
 
@@ -546,8 +590,8 @@ fn parse_key_value_arrays(
     }
 
     let n = key_datums.len();
-    let mut keys = Vec::with_capacity(n);
-    let mut values = Vec::with_capacity(n);
+    let mut keys = ::mcx::std_vec_with_capacity("pgcrypto", n)?;
+    let mut values = ::mcx::std_vec_with_capacity("pgcrypto", n)?;
     for i in 0..n {
         // Check that the key doesn't contain anything funny.
         if key_nulls[i] {
@@ -632,12 +676,11 @@ fn lookup(function: &str) -> Option<PGFunction> {
     })
 }
 
-/// pgcrypto.c:68 _PG_init. The custom enum GUC pgcrypto.builtin_crypto_enabled
-/// (DefineCustomEnumVariable, PGC_SUSET, on/off/fips) is defined statically in
-/// guc_tables like pg_stat_statements.* / auto_explain.* (this port has no
-/// DefineCustomXxxVariable machinery); the prefix reservation runs here, on
-/// the library's first load, exactly as C's MarkGUCPrefixReserved does.
 fn pg_init() -> PgResult<()> {
+    for &setting in settings::SETTINGS {
+        guc::DefineCustomVariable(setting)?;
+    }
+
     guc::MarkGUCPrefixReserved("pgcrypto");
     Ok(())
 }
@@ -966,6 +1009,53 @@ mod armor_header_tests {
             ))
             .sqlstate,
             ERRCODE_INVALID_PARAMETER_VALUE
+        );
+    }
+}
+
+// pgp-pgsql.c:400/:479 size the output MBuf from the input; mbuf.c:79
+// prepare_room grows it by 2*STEP for the writer's <= ENCBUF blocks.
+#[cfg(test)]
+mod mbuf_tests {
+    use super::*;
+
+    #[test]
+    fn input_sized_mbuf_is_refused_above_max_alloc_size() {
+        assert_eq!(mbuf_create(1073739771, 2048).unwrap(), 1073741823);
+        assert_eq!(
+            mbuf_create(1073739772, 2048).unwrap_err().message,
+            "invalid memory alloc request size 1073741824"
+        );
+        assert_eq!(mbuf_create(1073741691, 128).unwrap(), 1073741823);
+        assert_eq!(
+            mbuf_create(1073741692, 128).unwrap_err().message,
+            "invalid memory alloc request size 1073741824"
+        );
+    }
+
+    #[test]
+    fn encrypt_args_are_parsed_before_the_output_mbuf_is_sized() {
+        assert_eq!(
+            encrypt_setup(vec![0u8; 1073741692], Some(b"foo=1"), false).unwrap_err().message,
+            "Illegal argument to function"
+        );
+        assert_eq!(
+            encrypt_setup(vec![0u8; 1073741692], None, false).unwrap_err().message,
+            "invalid memory alloc request size 1073741824"
+        );
+    }
+
+    #[test]
+    fn mbuf_growth_fails_at_the_first_step_past_max_alloc_size() {
+        mbuf_room(1073741823, 1073741823).unwrap();
+        mbuf_room(1000, 100_000).unwrap();
+        assert_eq!(
+            mbuf_room(1073741823, 1073741824).unwrap_err().message,
+            "invalid memory alloc request size 1073774591"
+        );
+        assert_eq!(
+            mbuf_room(1073741823 - 32768, 1073741823 + 1).unwrap_err().message,
+            "invalid memory alloc request size 1073774591"
         );
     }
 }

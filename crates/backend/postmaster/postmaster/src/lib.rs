@@ -16,12 +16,14 @@ use std::sync::OnceLock;
 
 use types_core::init::{BackendType, BACKEND_NUM_TYPES};
 use types_core::pid_t;
-use types_error::{ErrorLocation, PgResult, DEBUG1, DEBUG2, LOG};
+use types_error::{ErrorLocation, PgResult, DEBUG1, DEBUG2, DEBUG4, LOG};
 use types_storage::latch::LatchHandle;
 use types_storage::waiteventset::WaitEventSetHandle;
 
 #[cfg(not(target_family = "wasm"))]
 pub mod crash_signals;
+#[cfg(target_os = "linux")]
+mod core_trim;
 // wasm32: no signals on WASI — a fatal fault is a wasm trap and the runtime
 // itself reports it; there is no disposition to install or restore.
 #[cfg(target_family = "wasm")]
@@ -31,10 +33,11 @@ pub mod crash_signals {
 pub mod main_entry;
 pub mod serverloop;
 pub mod statemachine;
+pub mod supervisor;
 #[cfg(test)]
 mod tests;
 
-pub use main_entry::{CheckMain, PostmasterMain};
+pub use main_entry::PostmasterMain;
 
 pub(crate) const SRC: &str = "src/backend/postmaster/postmaster.c";
 
@@ -249,6 +252,7 @@ pub struct PostmasterState {
     pub walreceiver: Option<PmChild>,
     pub walsummarizer: Option<PmChild>,
     pub syslogger: Option<PmChild>,
+    pub instance_aux: Option<PmChild>,
 }
 
 impl PostmasterState {
@@ -283,6 +287,7 @@ impl PostmasterState {
             walreceiver: None,
             walsummarizer: None,
             syslogger: None,
+            instance_aux: None,
         }
     }
 }
@@ -320,9 +325,15 @@ pub(crate) fn publish_pm_latch(l: LatchHandle) {
     let _ = PM_LATCH.set(l);
 }
 
+// Reached from the real sigaction handlers (main_entry.rs pqsignal), which
+// may interrupt this very thread while it holds its waiter slot mutex
+// (begin_fd_park/end_fd_park around the ServerLoop block): the signal-route
+// SetLatch never blocks, as C's handler-safe SetLatch (latch.c:290) never
+// does. The latch is the postmaster's own, so the route is the self-pipe
+// byte (WakeupMyProc) when the mutex is held.
 pub(crate) fn set_pm_latch() {
     if let Some(l) = PM_LATCH.get() {
-        latch::SetLatch(*l);
+        latch::SetLatchFromSignalHandler(*l);
     }
 }
 
@@ -357,6 +368,13 @@ pub fn handle_pm_shutdown_request_signal(sig: i32) {
 pub fn handle_pm_child_exit_signal(_sig: i32) {
     PENDING_PM_CHILD_EXIT.store(true, Ordering::Release);
     set_pm_latch();
+}
+
+/// postmaster.c:3755/3760 signal_child(SysLoggerPMChild, SIGUSR1): the
+/// DEBUG3 signal line, then the collector's direct poke.
+pub(crate) fn rotate_syslogger(logger: &PmChild) {
+    statemachine::log_signal_child(logger, procsignal::signums::SIGUSR1);
+    syslogger::collector_kill(procsignal::signums::SIGUSR1);
 }
 
 pub(crate) fn report(level: types_error::ErrorLevel, msg: String, line: i32, func: &'static str) {
@@ -395,6 +413,8 @@ pub fn process_pm_reload_request() -> PgResult<()> {
             "process_pm_reload_request",
         );
         guc_file::ProcessConfigFile(types_guc::GucContext::PGC_SIGHUP)?;
+        supervisor::notify_restart_after_crash();
+        supervisor::publish_config(main_entry::pg_start_time());
         // Publish the post-reload BASE snapshot before children are told to
         // re-read: a child's own reload pass (and any reload-diff it runs)
         // then sees one atomic old-base -> new-base transition
@@ -489,6 +509,7 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
     if pmsignal::CheckPostmasterSignal(PMSIGNAL_BEGIN_HOT_STANDBY)
         && with_pm(|pm| pm.pm_state == PMState::PM_RECOVERY && pm.shutdown == NoShutdown)
     {
+        launch_backend::rtpool::gravity_standby_ready();
         report(
             LOG,
             "database system is ready to accept read-only connections".into(),
@@ -502,6 +523,7 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
             // Some workers may be scheduled to start now (postmaster.c:3740).
             pm.start_worker_needed = true;
         });
+        supervisor::notify_ready();
     }
 
     if pmsignal::CheckPostmasterSignal(PMSIGNAL_BACKGROUND_WORKER_CHANGE) {
@@ -511,12 +533,12 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
 
     // signal_child(SIGUSR1) has no route to the slotless logger thread;
     // direct poke (see syslogger::collector_kill).
-    if with_pm(|pm| pm.syslogger.is_some()) {
+    if let Some(logger) = with_pm(|pm| pm.syslogger) {
         if syslogger_seams::check_logrotate_signal::call() {
-            syslogger::collector_kill(procsignal::signums::SIGUSR1);
+            rotate_syslogger(&logger);
             syslogger_seams::remove_logrotate_signal_files::call();
         } else if pmsignal::CheckPostmasterSignal(PMSIGNAL_ROTATE_LOGFILE) {
-            syslogger::collector_kill(procsignal::signums::SIGUSR1);
+            rotate_syslogger(&logger);
         }
     }
 
@@ -589,6 +611,23 @@ pub fn process_pm_pmsignal() -> PgResult<()> {
 // table process_pm_child_exit reaps. C wait-status encoding throughout.
 static CHILD_EXIT_QUEUE: std::sync::Mutex<Vec<(pid_t, i32)>> = std::sync::Mutex::new(Vec::new());
 
+/// postmaster.c:2505-2512: maybe_reap_io_worker frees the pm slot and drops
+/// the count; only a crash status is reported (no LogChildExit line).
+fn reap_io_worker(child_slot: pmchild_seams::PmChildSlot, pid: pid_t, exitstatus: i32) -> PgResult<()> {
+    pmchild_seams::release_postmaster_child_slot::call(child_slot);
+    with_pm(|pm| {
+        if let Some(i) = pm.io_worker_children.iter().position(|c| c.map(|c| c.pid) == Some(pid)) {
+            pm.io_worker_children[i] = None;
+        }
+        pm.io_worker_count -= 1;
+    });
+    if !(exit_status_code(exitstatus) == Some(0) || exit_status_code(exitstatus) == Some(1)) {
+        handle_child_crash("io worker", pid, exitstatus)?;
+    }
+    serverloop::maybe_adjust_io_workers();
+    Ok(())
+}
+
 fn announce_child_exit(pid: pid_t, exitstatus: i32) {
     CHILD_EXIT_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push((pid, exitstatus));
     handle_pm_child_exit_signal(0);
@@ -622,6 +661,12 @@ fn log_child_exit(procname: &str, pid: pid_t, exitstatus: i32) {
 }
 
 pub(crate) fn log_child_exit_at(level: types_error::ErrorLevel, procname: &str, pid: pid_t, exitstatus: i32) {
+    child_exit_report(level, procname, pid, exitstatus)();
+}
+
+/// LogChildExit's line, its facts (the crashed child's activity) read now and the line written when the returned
+/// closure runs: handle_child_crash reads them before its quit broadcast and writes the line after (D4816).
+fn child_exit_report(level: types_error::ErrorLevel, procname: &str, pid: pid_t, exitstatus: i32) -> impl FnOnce() {
     // postmaster.c:2803-2845. Any non-zero status attaches the crashed
     // child's activity as DETAIL; activity_buffer is 1024 bytes (the default
     // track_activity_query_size), so the string is clipped to 1023.
@@ -646,18 +691,25 @@ pub(crate) fn log_child_exit_at(level: types_error::ErrorLevel, procname: &str, 
             )
         }
     };
-    let mut builder = elog::ereport(level).errmsg(message);
-    if let Some(activity) = activity {
-        builder = builder.errdetail(format!("Failed process was running: {activity}"));
+    move || {
+        let mut builder = elog::ereport(level).errmsg(message);
+        if let Some(activity) = activity {
+            builder = builder.errdetail(format!("Failed process was running: {activity}"));
+        }
+        let _ = builder.finish(loc(line, "LogChildExit"));
     }
-    let _ = builder.finish(loc(line, "LogChildExit"));
+}
+
+/// postmaster.c:2240: the reaper's entry line is DEBUG4.
+pub(crate) fn log_reaping_dead_processes() {
+    report_internal(DEBUG4, "reaping dead processes".into(), 2240, "process_pm_child_exit");
 }
 
 /// process_pm_child_exit — the SIGCHLD reaper over the thread-exit queue.
 pub fn process_pm_child_exit() -> PgResult<()> {
     PENDING_PM_CHILD_EXIT.store(false, Ordering::Release);
 
-    report_internal(DEBUG2, "reaping dead processes".into(), 2240, "process_pm_child_exit");
+    log_reaping_dead_processes();
 
     while let Some((pid, exitstatus)) = reap_one() {
         let status0 = exit_status_code(exitstatus) == Some(0);
@@ -708,6 +760,10 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             });
             statemachine::UpdatePMState(PMState::PM_RUN);
             with_pm(|pm| pm.conns_allowed = true);
+            launch_backend::rtpool::gravity_server_ready();
+            // the catalog pre-warm worker runs to completion before connections are accepted
+            with_pm(|pm| pm.start_worker_needed = true);
+            launch_backend::rtpool::gravity_prewarm_wait(&prewarm_tick);
 
             with_pm(|pm| pm.start_worker_needed = true);
 
@@ -718,6 +774,7 @@ pub fn process_pm_child_exit() -> PgResult<()> {
                 "process_pm_child_exit",
             );
             miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_READY)?;
+            supervisor::notify_ready();
             continue;
         }
 
@@ -807,6 +864,16 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             continue;
         }
 
+        // Status 0 or 1 is a normal stop; the launch pass restarts it.
+        if with_pm(|pm| pm.instance_aux.map(|c| c.pid)) == Some(pid) {
+            let aux = with_pm(|pm| pm.instance_aux.take()).expect("checked");
+            pmchild_seams::release_postmaster_child_slot::call(aux.child_slot);
+            if !(status0 || status1) {
+                handle_child_crash("instance aux process", pid, exitstatus)?;
+            }
+            continue;
+        }
+
         if with_pm(|pm| pm.syslogger.map(|c| c.pid)) == Some(pid) {
             let logger = with_pm(|pm| pm.syslogger.take()).expect("checked");
             pmchild_seams::release_postmaster_child_slot::call(logger.child_slot);
@@ -855,6 +922,9 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             Some((child_slot, BackendType::BgWorker)) => {
                 // CleanupBackend's B_BG_WORKER half.
                 let rw = bgworker::find_registered_worker_by_pid(pid);
+                if let Some(idx) = rw {
+                    bgworker::ReportPendingBackgroundWorkerStartup(idx);
+                }
                 let procname = match rw {
                     Some(idx) => format!("background worker \"{}\"", bgworker::rw_type(idx)),
                     None => "background worker".to_string(),
@@ -890,46 +960,25 @@ pub fn process_pm_child_exit() -> PgResult<()> {
             // is normal; the liveness term (pm.io_worker_count) decrements
             // here and the pool is re-leveled, mirroring C's
             // maybe_adjust_io_workers-after-reap.
-            Some((child_slot, BackendType::IoWorker)) => {
-                pmchild_seams::release_postmaster_child_slot::call(child_slot);
-                // maybe_reap_io_worker: free the pm slot + drop the count.
-                with_pm(|pm| {
-                    if let Some(i) = pm
-                        .io_worker_children
-                        .iter()
-                        .position(|c| c.map(|c| c.pid) == Some(pid))
-                    {
-                        pm.io_worker_children[i] = None;
-                    }
-                    pm.io_worker_count -= 1;
-                });
-                if !(status0 || status1) {
-                    handle_child_crash("io worker", pid, exitstatus)?;
-                } else {
-                    log_child_exit_at(DEBUG2, "io worker", pid, exitstatus);
-                }
-                serverloop::maybe_adjust_io_workers();
-            }
+            Some((child_slot, BackendType::IoWorker)) => reap_io_worker(child_slot, pid, exitstatus)?,
             Some((_slot, btype)) => panic!(
                 "process_pm_child_exit: reaper arm for {} unported (its owner extends the reaper when its main lands)",
                 miscinit::GetBackendTypeDesc(btype)
             ),
-            None => {
-                log_child_exit("untracked child process", pid, exitstatus);
-                // Untracked-thread crash announce: the runtime pool/standing
-                // executors are registry-invisible (no pmchild slot), but a
-                // PANIC-class death there must still run the crash cascade —
-                // the fsync law depends on it (a demoted PANIC converts a
-                // failed fsync back into "retry and trust"). Clean/FATAL
-                // statuses stay log-only, exactly as before.
-                if !(status0 || status1) {
-                    handle_child_crash("untracked child process", pid, exitstatus)?;
-                }
-            }
+            None => reap_untracked_child(pid, exitstatus)?,
         }
     }
 
     statemachine::PostmasterStateMachine()
+}
+
+fn reap_untracked_child(pid: pid_t, exitstatus: i32) -> PgResult<()> {
+    if !matches!(exit_status_code(exitstatus), Some(0 | 1)) {
+        handle_child_crash("untracked child process", pid, exitstatus)?;
+    } else {
+        log_child_exit("untracked child process", pid, exitstatus);
+    }
+    Ok(())
 }
 
 /// HandleChildCrash. Covers the catchable crash class only (caught panics);
@@ -940,15 +989,21 @@ fn handle_child_crash(procname: &str, pid: pid_t, exitstatus: i32) -> PgResult<(
         return Ok(());
     }
 
-    log_child_exit(procname, pid, exitstatus);
+    // D4816: act, then log. A LOG line is a synchronous write(2) to server.log (elog has no queue with
+    // logging_collector off), and under IO pressure one waited 0.7-3 s on the ext4 journal (D4812). In C's order
+    // (LogChildExit, this line, then the quit) a crashed backend's peers ran on for those writes, so the quit
+    // broadcast goes first and both lines after it (the child's activity still read before). Do not restore C's
+    // order: server.log's line order is not a contract (main, 2026-10-17).
+    let exit_line = child_exit_report(LOG, procname, pid, exitstatus);
+    let quit = statemachine::HandleFatalError(pmsignal::QuitSignalReason::PMQUIT_FOR_CRASH, true);
+    exit_line();
     report(
         LOG,
         "terminating any other active server processes".into(),
         2804,
         "HandleChildCrash",
     );
-
-    statemachine::HandleFatalError(pmsignal::QuitSignalReason::PMQUIT_FOR_CRASH, true)
+    quit
 }
 
 /// pm_service_pending seam impl (SIMCORPUS): one postmaster service quantum
@@ -978,6 +1033,15 @@ fn pm_service_pending() {
     }
 }
 
+/// The pre-warm wait's step: take the workers registered meanwhile (the chain's next), then start what is due.
+fn prewarm_tick() {
+    if pmsignal::CheckPostmasterSignal(pmsignal::PMSignalReason::PMSIGNAL_BACKGROUND_WORKER_CHANGE) {
+        bgworker::BackgroundWorkerStateChange(with_pm(|pm| pm.pm_state < PMState::PM_STOP_BACKENDS));
+        with_pm(|pm| pm.start_worker_needed = true);
+    }
+    statemachine::maybe_start_bgworkers();
+}
+
 /// pm_promote_run seam impl (DST-MULTIBACKEND): the startup-exit promotion
 /// for harness boot threads that play the postmaster — the arm of
 /// process_pm_child_exit's startup case a PM_INIT surrogate never runs
@@ -1002,6 +1066,8 @@ fn pm_promote_run() {
         pm.conns_allowed = true;
         pm.start_worker_needed = true;
     });
+    launch_backend::rtpool::gravity_server_ready();
+    launch_backend::rtpool::gravity_prewarm_wait(&prewarm_tick);
 }
 
 pub fn init_seams() {

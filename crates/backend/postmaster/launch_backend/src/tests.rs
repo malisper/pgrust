@@ -9,6 +9,7 @@ use types_startup::{BackendStartupData, CacState};
 
 #[derive(Debug)]
 struct ChildSnapshot {
+    stack_budget: isize,
     my_proc_pid: i32,
     is_under_postmaster: bool,
     work_mem: i32,
@@ -24,6 +25,7 @@ struct ChildSnapshot {
     client_sock: Option<i32>,
     sigterm_blocked: bool,
     sigquit_in_blocksig: bool,
+    sigabrt_disposition: bool,
 }
 
 static SNAPSHOT_TX: Mutex<Option<Sender<ChildSnapshot>>> = Mutex::new(None);
@@ -60,7 +62,9 @@ fn install() {
             let mut cur: libc::sigset_t = unsafe { core::mem::zeroed() };
             // SAFETY: null set with a valid oldset out-param reads the mask.
             unsafe { libc::sigprocmask(libc::SIG_SETMASK, core::ptr::null(), &mut cur) };
+            stack_depth::assign_max_stack_depth(60000);
             let snap = ChildSnapshot {
+                stack_budget: stack_depth::max_stack_depth_bytes(),
                 my_proc_pid: init_small::globals::MyProcPid(),
                 is_under_postmaster: init_small::globals::IsUnderPostmaster(),
                 work_mem: init_small::globals::work_mem(),
@@ -76,6 +80,7 @@ fn install() {
                 client_sock: init_small::globals::MyClientSocket().map(|c| c.sock),
                 sigterm_blocked: unsafe { libc::sigismember(&cur, libc::SIGTERM) == 1 },
                 sigquit_in_blocksig: masks.block_sig_contains(libc::SIGQUIT),
+                sigabrt_disposition: procsignal::thread_signal_disposition_installed(libc::SIGABRT),
             };
             SNAPSHOT_TX.lock().unwrap().as_ref().unwrap().send(snap).unwrap();
             panic!("test capture complete");
@@ -104,6 +109,7 @@ fn child_names_match_c_table() {
         "wal_summarizer",
         "wal_writer",
         "syslogger",
+        "instance_aux",
     ];
     for (i, bt) in BackendType::ALL.iter().enumerate() {
         assert_eq!(postmaster_child_name(*bt), expected[i], "{bt:?}");
@@ -143,6 +149,12 @@ fn launch_backend_thread_runs_child_init_in_order() {
     // thread (C: fork inheritance); a stand-in value proves the wire.
     fd::vfd::set_max_safe_fds_value(987);
 
+    stack_depth::assign_max_stack_depth(60000);
+    let reserved_stack = child_thread_stack_size();
+    let expected_budget = stack_depth::scaled_max_stack_depth_bytes().min(
+        (reserved_stack - (reserved_stack / 2).min(8 << 20)) as isize,
+    );
+
     let startup = StartupData::Backend(BackendStartupData {
         can_accept_connections: CacState::Ok,
         socket_created: 111,
@@ -157,6 +169,7 @@ fn launch_backend_thread_runs_child_init_in_order() {
     assert!(pid >= 1000, "synthetic pid, got {pid}");
 
     let snap = rx.recv_timeout(Duration::from_secs(10)).expect("child snapshot");
+    assert_eq!(snap.stack_budget, expected_budget);
     assert_eq!(snap.my_proc_pid, pid);
     assert!(snap.is_under_postmaster);
     assert_eq!(snap.work_mem, 4321);
@@ -172,6 +185,21 @@ fn launch_backend_thread_runs_child_init_in_order() {
     assert_eq!(snap.client_sock, Some(33));
     assert!(snap.sigterm_blocked);
     assert!(!snap.sigquit_in_blocksig);
+    assert!(snap.sigabrt_disposition, "a SIGABRT broadcast must find a disposition, not pend forever");
+}
+
+// send_abort_for_crash / send_abort_for_kill: the SIGABRT broadcast has to
+// kill the child (C's default action), announced as WTERMSIG(SIGABRT).
+#[test]
+fn sigabrt_disposition_kills_the_child_thread() {
+    let status = std::thread::spawn(|| {
+        let payload = std::panic::catch_unwind(default_sigabrt_handler)
+            .expect_err("the SIGABRT rendering must unwind, not return");
+        panic_payload_to_exit_status(payload.as_ref())
+    })
+    .join()
+    .expect("the SIGABRT rendering must stay contained in its own thread");
+    assert_eq!(status, procsignal::signums::SIGABRT);
 }
 
 // The Main::Unported class is empty since GL-AIO-1 ported IoWorkerMain (its
@@ -303,37 +331,17 @@ fn i2_build_is_panic_unwind_not_abort() {
     );
 }
 
-/// #67 (point 3): a caught backend panic skips the exit-callback drain, so
-/// nothing released the LWLocks the dead task held; a sibling parked in the
-/// semaphore wait for one of them has no drain point and wedges the crash
-/// cycle. The crash path must release the dying thread's held set itself.
+/// D2938: the semaphore wait's lap hook runs on every lap of every LWLock wait
+/// that ends without a count; on a thread with no ProcSignal slot and no pool
+/// identity it does nothing.
 #[test]
-fn crash_exit_releases_held_lwlocks() {
-    use ::lwlock::{LWLockAcquire, LWLockHeldByMe, LWLockPadded, LW_EXCLUSIVE, LW_SHARED};
-    let slots = [LWLockPadded::new_unlocked(0), LWLockPadded::new_unlocked(0)];
-    let held = std::thread::scope(|s| {
-        s.spawn(|| {
-            LWLockAcquire(&slots[0].lock, LW_EXCLUSIVE, 0).unwrap();
-            LWLockAcquire(&slots[1].lock, LW_SHARED, 0).unwrap();
-            let payload = std::panic::catch_unwind(|| panic!("backend panic under lock"))
-                .expect_err("must unwind");
-            release_crash_held_lwlocks(payload.as_ref());
-            (LWLockHeldByMe(&slots[0].lock), LWLockHeldByMe(&slots[1].lock))
-        })
-        .join()
-        .expect("contained on its own thread")
-    });
-    assert_eq!(held, (false, false), "the crash path must release every held LWLock");
-    // The lock is genuinely free again: a sibling can take it exclusively.
-    assert!(LWLockAcquire(&slots[0].lock, LW_EXCLUSIVE, 0).unwrap());
-    assert!(LWLockAcquire(&slots[1].lock, LW_EXCLUSIVE, 0).unwrap());
-    ::lwlock::LWLockReleaseAll().unwrap();
-
-    // A clean proc_exit owes its release to the callback drain, not here.
-    LWLockAcquire(&slots[0].lock, LW_SHARED, 0).unwrap();
-    release_crash_held_lwlocks(&ipc::ProcExitThread { code: 0 });
-    assert!(LWLockHeldByMe(&slots[0].lock));
-    ::lwlock::LWLockReleaseAll().unwrap();
+fn semaphore_wait_lap_is_inert_off_the_crash_path() {
+    std::thread::spawn(|| {
+        semaphore_wait_lap();
+        semaphore_wait_lap();
+    })
+    .join()
+    .expect("an ordinary thread survives its laps");
 }
 
 // Every thread this crate brings up pairs set_stack_base with the per-thread
@@ -346,4 +354,19 @@ fn every_child_thread_arms_its_stack_ceiling() {
     let ceilings = src.matches("stack_depth::set_thread_stack_ceiling(").count();
     assert!(bases >= 5, "{bases}");
     assert_eq!(bases, ceilings);
+}
+
+/// A standby leaving standby_loop on a parked-announce path (pool flushed
+/// or crash-fenced under it) drops its own CHILD_THREADS entry and pid
+/// reservation: the reaper skips a park's announce, so nothing else would.
+#[test]
+fn retired_standby_leaves_no_child_thread_or_reserved_pid() {
+    let pid = reserve_child_pid().expect("a synthetic pid");
+    let handle = std::thread::spawn(|| {});
+    CHILD_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push((pid, handle));
+    assert!(RESERVED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid));
+    wpool::retire_child_thread(pid);
+    assert!(!CHILD_THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(p, _)| *p == pid));
+    assert!(!RESERVED_PIDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&pid));
+    wpool::retire_child_thread(pid);
 }

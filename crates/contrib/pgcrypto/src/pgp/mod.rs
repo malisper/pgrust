@@ -12,6 +12,7 @@ pub mod packet;
 pub mod pubdec;
 pub mod pubenc;
 pub mod pubkey;
+pub mod pull;
 pub mod s2k;
 
 use context::PgpContext;
@@ -64,6 +65,12 @@ pub fn args_unicode_mode(args: Option<&[u8]>) -> Result<bool, String> {
     Ok(ctx.unicode_mode != 0)
 }
 
+/// pgp-pgsql.c:475 decrypt_internal: init_work parses the args before the
+/// output MBuf is sized from the input.
+pub fn validate_args(args: Option<&[u8]>) -> Result<(), String> {
+    args_unicode_mode(args).map(|_| ())
+}
+
 // pgp-pgsql.c:511 decrypt_internal: check_expect runs on the decrypted
 // context whether or not pgp_decrypt failed; the NOTICEs precede the ERROR.
 fn finish_decrypt(
@@ -98,10 +105,16 @@ pub fn sym_decrypt(
     }
     ctx.text_mode = if need_text { 1 } else { 0 };
     set_symkey(key).map_err(|e| DecryptError { message: e, notices: Vec::new() })?;
+    ctx.mbuf_cap = decrypt_mbuf_cap(data.len());
 
     let exp = ctx.clone();
     let result = decrypt::decrypt_symmetric(&mut ctx, data, key);
     finish_decrypt(&exp, &ctx, result)
+}
+
+/// pgp-pgsql.c:479 decrypt_internal: mbuf_create(VARSIZE_ANY(data) + 2048).
+fn decrypt_mbuf_cap(input_len: usize) -> usize {
+    input_len + 4 + 2048
 }
 
 fn build_expect_notices(exp: &PgpContext, ctx: &PgpContext) -> Vec<String> {
@@ -130,24 +143,30 @@ pub fn pub_encrypt(
     key: &[u8],
     args: Option<&[u8]>,
     is_text: bool,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, DecryptError> {
     let mut ctx = PgpContext::default();
+    let fail = |message: String, ctx: &PgpContext| DecryptError {
+        message,
+        notices: ctx.debug_notices.clone(),
+    };
     if let Some(a) = args {
-        ctx.parse_args(a)?;
+        ctx.parse_args(a).map_err(|e| fail(e, &ctx))?;
     }
     ctx.text_mode = if is_text { 1 } else { 0 };
 
-    let pk = pubkey::read_key(key, None, 0)?;
+    let pk = pubkey::read_key(key, None, 0, &mut ctx).map_err(|e| fail(e, &ctx))?;
 
     let klen = consts::cipher_key_size(ctx.cipher_algo);
     let mut sess_key = vec![0u8; klen];
     if !consts::fill_random(&mut sess_key) {
-        return Err(consts::NO_RANDOM.to_string());
+        return Err(fail(consts::NO_RANDOM.to_string(), &ctx));
     }
 
     let mut out = Vec::new();
-    pubenc::write_pubenc_sesskey(&mut out, &pk, ctx.cipher_algo, &sess_key)?;
-    encrypt::write_encdata_packet(&ctx, data, &sess_key, &mut out)?;
+    let cipher_algo = ctx.cipher_algo;
+    pubenc::write_pubenc_sesskey(&mut out, &pk, cipher_algo, &sess_key, &mut ctx)
+        .map_err(|e| fail(e, &ctx))?;
+    encrypt::write_encdata_packet(&ctx, data, &sess_key, &mut out).map_err(|e| fail(e, &ctx))?;
     Ok(out)
 }
 
@@ -165,12 +184,15 @@ pub fn pub_decrypt(
     }
     ctx.text_mode = if need_text { 1 } else { 0 };
 
-    let pk = pubkey::read_key(key, psw, 1)
-        .map_err(|e| DecryptError { message: e, notices: Vec::new() })?;
+    let pk = pubkey::read_key(key, psw, 1, &mut ctx)
+        .map_err(|e| DecryptError { message: e, notices: ctx.debug_notices.clone() })?;
+    ctx.mbuf_cap = decrypt_mbuf_cap(data.len());
 
     let exp = ctx.clone();
-    let result = decrypt::decrypt_pubkey(&mut ctx, data, &mut |ctx, body| {
-        let (cipher, key) = pubdec::parse_pubenc_sesskey(ctx, &pk, body)?;
+    let result = decrypt::decrypt_pubkey(&mut ctx, data, &mut |cx, pkt| {
+        let (cipher, key) = pubdec::parse_pubenc_sesskey(cx, &pk, pkt)?;
+        // pgp-pubdec.c:235: the recovered cipher is the context's.
+        cx.ctx.cipher_algo = cipher;
         Ok(decrypt::SessKey { cipher, key })
     });
     finish_decrypt(&exp, &ctx, result)
@@ -365,11 +387,60 @@ mod tests {
         assert_eq!(err.notices, ["dbg: check_eme_pkcs1_v15 failed"]);
     }
 
+    // Audit-found public-key/S2K debug parity (pgp-pubdec.c:235,
+    // pgp-decrypt.c:633/646, pgp-mpi-openssl.c, pgp-pubkey.c:483/492).
+    #[test]
+    fn pubkey_and_s2k_debug_lines_follow_c() {
+        let pubkey = armor::armor_decode(RSA_PUBKEY.as_bytes()).expect("dearmor pubkey");
+        let seckey = armor::armor_decode(RSA_SECKEY.as_bytes()).expect("dearmor seckey");
+        let ct = pub_encrypt(b"m", &pubkey, Some(b"cipher-algo=aes256"), true).expect("encrypt");
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"expect-cipher-algo=aes256"), true).unwrap();
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"expect-cipher-algo=aes128"), true).unwrap();
+        assert_eq!(out.notices, ["pgp_decrypt: unexpected cipher_algo: expected 7 got 9"]);
+
+        let err = sym_decrypt(&unhex("c30404070063"), b"k",
+            Some(b"expect-s2k-mode=3, expect-s2k-digest-algo=sha1"), true).unwrap_err();
+        assert_eq!(err.notices, [
+            "pgp_decrypt: unexpected s2k_mode: expected 3 got 0",
+            "pgp_decrypt: unexpected s2k_digest_algo: expected 2 got 99",
+        ]);
+        let err = sym_decrypt(&unhex("c3020507"), b"k",
+            Some(b"sess-key=1, expect-s2k-cipher-algo=aes256"), true).unwrap_err();
+        assert_eq!(err.notices, ["pgp_decrypt: unexpected s2k_cipher_algo: expected 9 got 7"]);
+
+        let err = pub_decrypt(&unhex("c10d03000000000000000001000101"),
+            &unhex("c715040000000001000000000000000000000000000000"), None, Some(b"debug=1"), false)
+            .unwrap_err();
+        assert_eq!((err.message.as_str(), &err.notices[..]),
+            ("Wrong key", &["dbg: check_eme_pkcs1_v15 failed".to_string()][..]));
+        let err = pub_decrypt(&unhex("c11003000000000000000010000201000101"),
+            &unhex("c715040000000010000201000202000101000001010002"), None, Some(b"debug=1"), false)
+            .unwrap_err();
+        assert_eq!(err.notices, [
+            "dbg: mpi_to_bn: bignum conversion failed: mpi=2, bn=1",
+            "dbg: mpi_to_bn: bignum conversion failed: mpi=2, bn=1",
+        ]);
+
+        let err = pub_encrypt(b"x", &[0x01], Some(b"debug=1"), true).unwrap_err();
+        assert_eq!(err.notices, ["dbg: pgp_parse_pkt_hdr: not pkt hdr"]);
+        let mut key = unhex("ce2b04000000000100f000");
+        key.extend_from_slice(&[0xff; 29]);
+        key.extend_from_slice(&unhex("0011010001"));
+        let err = pub_encrypt(b"x", &key, Some(b"debug=1"), true).unwrap_err();
+        assert_eq!((err.message.as_str(), &err.notices[..]), ("Math operation failed",
+            &["dbg: mpi_to_bn: bignum conversion failed: mpi=240, bn=232".to_string()][..]));
+        let err = pub_encrypt(b"x", &unhex("c7e10000"), None, true).unwrap_err();
+        assert_eq!(err.message, "Refusing to encrypt with secret key");
+        let err = pub_encrypt(b"x", &unhex("d4e10000"), None, true).unwrap_err();
+        assert_eq!(err.message, "Unexpected packet in key data");
+    }
+
     #[test]
     fn pub_encrypt_refuses_secret_key() {
         let seckey = armor::armor_decode(RSA_SECKEY.as_bytes()).expect("dearmor seckey");
         let err = pub_encrypt(b"Secret msg", &seckey, None, true).unwrap_err();
-        assert_eq!(err, "Refusing to encrypt with secret key");
+        assert_eq!(err.message, "Refusing to encrypt with secret key");
     }
 
     #[test]
@@ -409,5 +480,44 @@ mod tests {
         let out = pub_decrypt(&msg, &seckey, None, Some(b"ignore-cipher-failure=1"), true)
             .expect("pub decrypt");
         assert_eq!(out.plaintext, b"Secret message.");
+    }
+
+    // pgp-encrypt.c:651: the data cipher is created before init_compress, so
+    // twofish (accepted by the option parser, absent from the cipher table)
+    // is reported ahead of a BZIP2 compress-algo.
+    #[test]
+    fn cipher_failure_precedes_compression_failure() {
+        let err = sym_encrypt(b"x", b"k", Some(b"s2k-cipher-algo=aes, cipher-algo=twofish, compress-algo=3"), true)
+            .unwrap_err();
+        assert_eq!(err, "Unsupported cipher algorithm");
+        let err = sym_encrypt(b"x", b"k", Some(b"cipher-algo=aes, compress-algo=3"), true).unwrap_err();
+        assert_eq!(err, "Unsupported compression algorithm");
+        let pubkey = armor::armor_decode(RSA_PUBKEY.as_bytes()).expect("dearmor pubkey");
+        let err = pub_encrypt(b"x", &pubkey, Some(b"cipher-algo=twofish, compress-algo=3"), true).unwrap_err();
+        assert_eq!(err.message, "Unsupported cipher algorithm");
+    }
+
+    // pgp-mpi-openssl.c:186 + bn_gcd.c: BN_mod_inverse refuses the modulus 1
+    // of a crafted Elgamal secret subkey (p = 1) -> "Math operation failed",
+    // with no px_debug line.
+    #[test]
+    fn elgamal_modulus_one_is_math_failed() {
+        let key = unhex("c715040000000010000101000202000101000001010002");
+        let msg = unhex("c11003000000000000000010000101000101");
+        let err = pub_decrypt(&msg, &key, None, Some(b"debug=1"), false).unwrap_err();
+        assert_eq!((err.message.as_str(), err.notices.len()), ("Math operation failed", 0));
+    }
+
+    // pgp.c:234 pgp_set_sess_key stores `use ? 1 : 0`; the public-key decrypt
+    // path leaves it for check_expect (pgp-pgsql.c:513).
+    #[test]
+    fn sess_key_option_is_normalised_before_check_expect() {
+        let pubkey = armor::armor_decode(RSA_PUBKEY.as_bytes()).expect("dearmor pubkey");
+        let seckey = armor::armor_decode(RSA_SECKEY.as_bytes()).expect("dearmor seckey");
+        let ct = pub_encrypt(b"x", &pubkey, None, true).expect("pub encrypt");
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=5, expect-sess-key=5"), true).expect("decrypt");
+        assert_eq!(out.notices, ["pgp_decrypt: unexpected use_sess_key: expected 5 got 1"]);
+        let out = pub_decrypt(&ct, &seckey, None, Some(b"sess-key=5, expect-sess-key=1"), true).expect("decrypt");
+        assert!(out.notices.is_empty(), "{:?}", out.notices);
     }
 }

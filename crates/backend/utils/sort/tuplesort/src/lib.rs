@@ -1,10 +1,12 @@
-// tuplesort.c + tuplesortvariants.c serial core, in-memory + external
-// (spill-to-tape balanced k-way merge in tape.rs over sort_storage's
-// logtape); parallel sort and cstring datum sorts = loud panics naming C.
+// tuplesort.c + tuplesortvariants.c core, in-memory + external (spill-to-tape
+// balanced k-way merge in tape.rs over sort_storage's logtape), plus the
+// parallel worker/leader arms for btree index sorts (Sharedsort);
+// cstring datum sorts = loud panics naming C.
 #![allow(non_snake_case)]
 
 use core::cell::Cell;
 use core::mem;
+use std::sync::Arc;
 
 use ::datum::{Datum, NullableDatum};
 use ::mcx::{McxOwned, Mcx, MemoryContext, PgVec};
@@ -91,46 +93,6 @@ pub fn init_seams() {
             Ok(out)
         },
     );
-    tuplesort_seams::pgrcolumnar_ingest_sort::set(|tup_desc, keys, work_mem| {
-        use tuplesort_seams::CbSortKeyKind;
-        assert!(!keys.is_empty());
-        let ssup: Vec<SortSupport> = keys
-            .iter()
-            .map(|&(attno, kind)| SortSupport {
-                ssup_collation: ::types_core::catalog::C_COLLATION_OID,
-                ssup_reverse: false,
-                ssup_nulls_first: false,
-                ssup_attno: attno,
-                comparator: match kind {
-                    CbSortKeyKind::Int16 => SortComparator::Int16,
-                    CbSortKeyKind::Int32 => SortComparator::Int32,
-                    CbSortKeyKind::Int64 => SortComparator::SignedI64,
-                    CbSortKeyKind::TextC => SortComparator::TextC,
-                },
-            })
-            .collect();
-        let ts = Tuplesort::begin_heap_with_keys(tup_desc, &ssup, work_mem, TUPLESORT_NONE);
-        Ok(Box::new(CbIngestSortImpl { ts }))
-    });
-}
-
-// pgrcolumnar ingest-sort seam impl: a heap tuplesort driven value-wise.
-struct CbIngestSortImpl {
-    ts: Tuplesort,
-}
-
-impl tuplesort_seams::CbIngestSort for CbIngestSortImpl {
-    fn put_row(&mut self, values: &[Datum], isnull: &[bool]) -> PgResult<()> {
-        self.ts.putvalues(values, isnull)
-    }
-
-    fn sort(&mut self) -> PgResult<()> {
-        self.ts.performsort()
-    }
-
-    fn next_row(&mut self, values: &mut [Datum], isnull: &mut [bool]) -> PgResult<bool> {
-        self.ts.getvalues(true, values, isnull)
-    }
 }
 
 pub const TUPLESORT_NONE: i32 = 0;
@@ -332,6 +294,7 @@ pub struct TuplesortData<'m> {
     variant: SortVariant,
     // Unique violation recorded mid-sort, surfaced by performsort.
     unique_violation: Cell<Option<Box<PgError>>>,
+    unique_violated: Cell<bool>,
     // Spill-only tail (declared last: the in-memory hot fields above keep
     // their pre-spill cache-line footprint). tuple_mem is C's tupleMem —
     // per-tuple memory alone so dumptuples can return exactly the tuple
@@ -344,6 +307,56 @@ pub struct TuplesortData<'m> {
     // Dropped on an error path: C never reaches tuplesort_end there, so the
     // "ended" trace line is not written.
     discarded: bool,
+    // Parallel sort coordination (C shared/worker/nParticipants): None for a
+    // serial sort; worker is -1 for serial and leader sorts.
+    shared: Option<Arc<Sharedsort>>,
+    worker: i32,
+    n_participants: i32,
+}
+
+/// `Sharedsort` (tuplesort.c:343): the state every participant of one
+/// parallel sort shares; workers' result runs live in `fileset`.
+pub struct Sharedsort {
+    state: pgsync::Mutex<SharedsortState>,
+    fileset: fd::fileset::FileSet,
+}
+
+struct SharedsortState {
+    current_worker: i32,
+    workers_finished: i32,
+    tapes: Vec<sort_storage::TapeShare>,
+}
+
+impl Sharedsort {
+    fn lock(&self) -> pgsync::MutexGuard<'_, SharedsortState> {
+        pgsync::lock(&self.state)
+    }
+}
+
+/// `tuplesort_initialize_shared`: called by the leader before launching
+/// workers; `n_workers` counts every participant tuplesort.
+pub fn tuplesort_initialize_shared(n_workers: i32) -> PgResult<Arc<Sharedsort>> {
+    assert!(n_workers > 0);
+    let tapes = ::mcx::std_vec_from_elem(
+        "utils",
+        sort_storage::TapeShare { firstblocknumber: 0 },
+        n_workers as usize,
+    )?;
+    Ok(Arc::new(Sharedsort {
+        state: pgsync::Mutex::new(SharedsortState {
+            current_worker: 0,
+            workers_finished: 0,
+            tapes,
+        }),
+        fileset: fd::fileset::FileSet::init()?,
+    }))
+}
+
+/// `SortCoordinateData`.
+pub struct SortCoordinate {
+    pub is_worker: bool,
+    pub n_participants: i32,
+    pub sharedsort: Arc<Sharedsort>,
 }
 
 ::mcx::bind!(pub TuplesortTy => TuplesortData<'mcx>);
@@ -356,15 +369,44 @@ pub struct Tuplesort(McxOwned<TuplesortTy>);
 impl Drop for Tuplesort {
     fn drop(&mut self) {
         self.0.with_mut(|st| {
-            // C tuplesort_free: the space figure is read before the tapes close.
-            if !st.discarded {
-                st.trace_free();
-            }
+            // C tuplesort_free: the space figure is read before the tapes
+            // close; the "ended" line follows LogicalTapeSetClose.
+            let silent = st.discarded || ABORT_RELEASE.with(|c| c.get());
+            let space = if silent { None } else { st.trace_free_space() };
             if let Some(ts) = st.tapes.take() {
                 let _ = ts.tapeset.close();
             }
+            if let Some(space) = space {
+                st.trace_free_log(space);
+            }
         })
     }
+}
+
+std::thread_local! {
+    static ABORT_RELEASE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Runs `f` (an aborted query's executor teardown) without the trace_sort
+/// "ended" lines: C never calls tuplesort_end there, the memory just goes.
+/// The flag goes back when `f` returns or unwinds (`AbortReleaseScope`).
+pub fn release_without_end_trace<R>(f: impl FnOnce() -> R) -> R {
+    let _scope = AbortReleaseScope(ABORT_RELEASE.with(|c| c.replace(true)));
+    f()
+}
+
+/// `release_without_end_trace`'s guard: its drop puts back the flag it found.
+struct AbortReleaseScope(bool);
+
+impl Drop for AbortReleaseScope {
+    fn drop(&mut self) {
+        ABORT_RELEASE.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn abort_release() -> bool {
+    ABORT_RELEASE.with(|c| c.get())
 }
 
 // C `bool trace_sort = false` (tuplesort.c:124): this crate owns the GUC's
@@ -376,10 +418,6 @@ impl Drop for Tuplesort {
 pub(crate) fn trace_sort() -> bool {
     trace_sort_guc()
 }
-
-/// C `state->worker`: this crate is the serial arm (SERIAL(state)), whose
-/// worker number is -1 in every trace line.
-pub(crate) const TRACE_WORKER: i32 = -1;
 
 /// C `elog(LOG, ...)` under trace_sort. LOG never raises; the finish result
 /// carries nothing for a LOG-level report.
@@ -423,6 +461,9 @@ struct CmpCtx<'a> {
     abbrev: &'a Option<Box<AbbrevState>>,
     variant: &'a SortVariant,
     unique_violation: &'a Cell<Option<Box<PgError>>>,
+    // Set with unique_violation: C ereports from inside the comparator, so
+    // no user comparator runs after the first duplicate pair.
+    violated: &'a Cell<bool>,
 }
 
 impl CmpCtx<'_> {
@@ -430,6 +471,9 @@ impl CmpCtx<'_> {
     fn comparetup(&self, a: &SortTuple, b: &SortTuple) -> i32 {
         if let SortVariant::IndexHash { high_mask, low_mask, max_buckets, .. } = self.variant {
             return Self::comparetup_index_hash(*high_mask, *low_mask, *max_buckets, a, b);
+        }
+        if self.violated.get() {
+            return 0;
         }
         let compare = ssup::apply_sort_comparator_in(
             self.mcx, a.datum1, a.isnull1, b.datum1, b.isnull1, &self.keys[0],
@@ -469,6 +513,9 @@ impl CmpCtx<'_> {
     /// `qsort_tuple_{unsigned,signed,int32}_compare`: `cmp` folds per instantiation.
     #[inline(always)]
     fn comparetup_spec(&self, cmp: SortComparator, a: &SortTuple, b: &SortTuple) -> i32 {
+        if self.violated.get() {
+            return 0;
+        }
         // SAFETY: every non-IndexHash variant carries >=1 sort key (begin_*
         // asserts); dispatch_cmp guards IndexHash. Per-compare bounds check
         // is C-unpaid work.
@@ -490,6 +537,9 @@ impl CmpCtx<'_> {
     #[inline(always)]
     fn comparetup_spec_notnull(&self, cmp: SortComparator, a: &SortTuple, b: &SortTuple) -> i32 {
         debug_assert!(!a.isnull1 && !b.isnull1);
+        if self.violated.get() {
+            return 0;
+        }
         // SAFETY: as comparetup_spec.
         let key0 = unsafe { self.keys.get_unchecked(0) };
         let c = ssup::apply_cmp_in(cmp, a.datum1, b.datum1, key0.ssup_collation, self.mcx);
@@ -564,15 +614,29 @@ impl CmpCtx<'_> {
             },
             SortVariant::Index { .. } => self.comparetup_index_btree_tiebreak(a, b),
             SortVariant::IndexHash { .. } => unreachable!("comparetup dispatches IndexHash whole"),
-            // Index/cluster sorts never arm abbrev (index-build abbrev lane).
             SortVariant::Cluster { tup_desc, attnums, nkeys, index_desc } => {
-                debug_assert!(self.abbrev.is_none());
                 // comparetup_cluster_tiebreak, haveDatum1 lane (datum1 always
                 // precomputed here, C's evaluate-in-comparator lane included);
                 // no TID tiebreak (C leaves equal keys in qsort order).
                 let (ta, tb) = unsafe {
                     (cluster_tuple_of(a.tuple), cluster_tuple_of(b.tuple))
                 };
+                if let Some(abbrev) = self.abbrev {
+                    let (mut isnull1, mut isnull2) = (false, false);
+                    // SAFETY: as the loop below.
+                    let (datum1, datum2) = unsafe {
+                        (
+                            ::types_tuple::heap_getattr(&ta, attnums[0] as i32, tup_desc, &mut isnull1),
+                            ::types_tuple::heap_getattr(&tb, attnums[0] as i32, tup_desc, &mut isnull2),
+                        )
+                    };
+                    let compare = ssup::apply_sort_comparator_as_in(
+                        abbrev.full_comparator, self.mcx, datum1, isnull1, datum2, isnull2, &self.keys[0],
+                    );
+                    if compare != 0 {
+                        return compare;
+                    }
+                }
                 for nkey in 1..*nkeys as usize {
                     let key = &self.keys[nkey];
                     let (mut isnull1, mut isnull2) = (false, false);
@@ -605,10 +669,10 @@ impl CmpCtx<'_> {
         }
     }
 
-    /// `comparetup_index_btree_tiebreak`, no abbrev arm. C divergence: the
-    /// unique violation is deferred to performsort (no mid-qsort ereport).
+    /// `comparetup_index_btree_tiebreak`. C divergence: the unique violation
+    /// is recorded here and surfaced by the sort pass (no mid-qsort ereport);
+    /// every comparator is gated by `violated` from that compare on.
     fn comparetup_index_btree_tiebreak(&self, a: &SortTuple, b: &SortTuple) -> i32 {
-        debug_assert!(self.abbrev.is_none());
         let SortVariant::Index {
             tup_desc,
             nkeys,
@@ -622,6 +686,22 @@ impl CmpCtx<'_> {
         };
         let tuple1: nbtree::itup::ITup = a.tuple.cast_const().cast();
         let tuple2: nbtree::itup::ITup = b.tuple.cast_const().cast();
+        if let Some(abbrev) = self.abbrev {
+            let (mut isnull1, mut isnull2) = (false, false);
+            // SAFETY: live tuplecontext images formed under this descriptor.
+            let (datum1, datum2) = unsafe {
+                (
+                    nbtree::itup::index_getattr(tuple1, 1, tup_desc, &mut isnull1),
+                    nbtree::itup::index_getattr(tuple2, 1, tup_desc, &mut isnull2),
+                )
+            };
+            let compare = ssup::apply_sort_comparator_as_in(
+                abbrev.full_comparator, self.mcx, datum1, isnull1, datum2, isnull2, &self.keys[0],
+            );
+            if compare != 0 {
+                return compare;
+            }
+        }
         let mut equal_hasnull = a.isnull1;
 
         for nkey in 2..=(*nkeys as i16) {
@@ -646,10 +726,15 @@ impl CmpCtx<'_> {
 
         if *enforce_unique && !(!unique_nulls_not_distinct && equal_hasnull) {
             debug_assert!(!core::ptr::eq(tuple1, tuple2));
-            let prev = self.unique_violation.take();
-            self.unique_violation.set(Some(prev.unwrap_or_else(|| {
-                unique_violation_error(index_name, index_rel.as_deref(), tup_desc, tuple1)
-            })));
+            if !self.violated.replace(true) {
+                self.unique_violation.set(Some(unique_violation_error(
+                    index_name,
+                    index_rel.as_deref(),
+                    tup_desc,
+                    tuple1,
+                )));
+            }
+            return 0;
         }
 
         // SAFETY: t_tid header read of live images (contract above).
@@ -658,6 +743,12 @@ impl CmpCtx<'_> {
         debug_assert!(compare != 0, "ItemPointer values should never be equal");
         compare
     }
+}
+
+// C: sortKey->abbreviate = (i == 0 && base->haveDatum1) — the leading key of
+// an index/cluster sort abbreviates when its comparator has an arm.
+fn leading_key_abbrev(keys: &[SortSupport]) -> Option<Box<AbbrevState>> {
+    ssup::abbrev_arm_for(keys[0].comparator).map(|arm| Box::new(AbbrevState::new(arm)))
 }
 
 // comparetup_index_btree (tuplesortvariants.c): errdetail via the
@@ -731,6 +822,7 @@ macro_rules! ctx {
             abbrev: &$st.abbrev,
             variant: &$st.variant,
             unique_violation: &$st.unique_violation,
+            violated: &$st.unique_violated,
         }
     };
 }
@@ -960,7 +1052,8 @@ impl Tuplesort {
                 trace_random_access(sortopt)
             )
         });
-        let mut keys = Vec::with_capacity(nkeys);
+        let mut keys = Vec::new();
+        let _ = keys.try_reserve(nkeys);
         let mut abbrev_arm = None;
         for i in 0..nkeys {
             debug_assert!(att_nums[i] != 0 && sort_operators[i] != 0);
@@ -1021,11 +1114,33 @@ impl Tuplesort {
     /// `tuplesort_begin_index_btree`, serial arm; keys read straight off the
     /// index relation — the same values C pulls via `_bt_mkscankey`.
     pub fn begin_index_btree(
+        heap_rel: &types_rel::Relation<'_>,
+        index_rel: &types_rel::Relation<'_>,
+        enforce_unique: bool,
+        unique_nulls_not_distinct: bool,
+        work_mem: i32,
+        sortopt: i32,
+    ) -> PgResult<Tuplesort> {
+        Self::begin_index_btree_coordinated(
+            heap_rel,
+            index_rel,
+            enforce_unique,
+            unique_nulls_not_distinct,
+            work_mem,
+            None,
+            sortopt,
+        )
+    }
+
+    /// `tuplesort_begin_index_btree` with its `coordinate` argument: a
+    /// parallel worker's partial sort or the leader's final merge.
+    pub fn begin_index_btree_coordinated(
         _heap_rel: &types_rel::Relation<'_>,
         index_rel: &types_rel::Relation<'_>,
         enforce_unique: bool,
         unique_nulls_not_distinct: bool,
         work_mem: i32,
+        coordinate: Option<&SortCoordinate>,
         sortopt: i32,
     ) -> PgResult<Tuplesort> {
         const INDOPTION_DESC: i16 = 1 << 0;
@@ -1047,7 +1162,7 @@ impl Tuplesort {
             btorder_proc_check(index_rel, i)?;
         }
         amcanorder_check(index_rel)?;
-        let mut keys = Vec::with_capacity(nkeys);
+        let mut keys = ::mcx::std_vec_with_capacity("utils", nkeys)?;
         for i in 0..nkeys {
             let indoption = index_rel.rd_indoption[i];
             let collation = index_rel.rd_indcollation[i];
@@ -1071,7 +1186,7 @@ impl Tuplesort {
             unsafe { mem::transmute(index_rel.rd_att.clone()) };
         let index_rel_erased: std::rc::Rc<types_rel::RelationData<'static>> =
             unsafe { mem::transmute(index_rel.data_rc().clone()) };
-        Ok(Self::begin_index_traced(
+        let mut sort = Self::begin_index_traced(
             tup_desc,
             &keys,
             nkeys as u16,
@@ -1082,7 +1197,14 @@ impl Tuplesort {
             work_mem,
             sortopt,
             ru_start,
-        ))
+        );
+        if let Some(coordinate) = coordinate {
+            if sortopt & TUPLESORT_RANDOMACCESS != 0 {
+                return Err(Box::new(PgError::error("random access disallowed under parallel sort")));
+            }
+            sort.0.with_mut(|st| st.set_coordinate(coordinate));
+        }
+        Ok(sort)
     }
 
     /// `tuplesort_begin_index_gist`, serial arm; comparators resolved from
@@ -1109,7 +1231,7 @@ impl Tuplesort {
                 index_rel.rd_rel.relam
             ))));
         }
-        let mut keys = Vec::with_capacity(nkeys);
+        let mut keys = ::mcx::std_vec_with_capacity("utils", nkeys)?;
         for i in 0..nkeys {
             let comparator = ssup::comparator_for_gist_index_col(
                 index_rel.rd_opfamily[i],
@@ -1215,7 +1337,7 @@ impl Tuplesort {
             } else {
                 None
             };
-        let mut keys = Vec::with_capacity(nkeys);
+        let mut keys = ::mcx::std_vec_with_capacity("utils", nkeys)?;
         for i in 0..nkeys {
             let indoption = index_rel.rd_indoption[i];
             let collation = index_rel.rd_indcollation[i];
@@ -1232,12 +1354,13 @@ impl Tuplesort {
                 comparator,
             });
         }
+        let abbrev = if attnums[0] != 0 { leading_key_abbrev(&keys) } else { None };
         Ok(Self::begin_common(
             work_mem,
             sortopt,
             &keys,
             false,
-            None,
+            abbrev,
             SortVariant::Cluster { tup_desc: heap_tup_desc, attnums, nkeys: nkeys as u16, index_desc },
             ru_start,
         ))
@@ -1299,7 +1422,7 @@ impl Tuplesort {
             sortopt,
             keys,
             false,
-            None,
+            leading_key_abbrev(keys),
             SortVariant::Index {
                 tup_desc,
                 nkeys,
@@ -1386,6 +1509,9 @@ impl Tuplesort {
             let memtuples = PgVec::with_capacity_in(INITIAL_MEMTUPSIZE, mcx);
             let mut sort_keys = PgVec::with_capacity_in(keys.len(), mcx);
             sort_keys.extend_from_slice(keys);
+            if let Some(ab) = &abbrev {
+                sort_keys[0].comparator = ab.abbrev_comparator();
+            }
             let avail_mem = allowed_mem - memtuples_space(INITIAL_MEMTUPSIZE);
             Ok(TuplesortData {
                 mcx,
@@ -1422,6 +1548,9 @@ impl Tuplesort {
                 tapes: None,
                 ru_start,
                 discarded: false,
+                shared: None,
+                worker: -1,
+                n_participants: -1,
                 tuple_mem: 0,
                 sort_keys,
                 only_key,
@@ -1435,6 +1564,7 @@ impl Tuplesort {
                 rowref_missing: false,
                 variant,
                 unique_violation: Cell::new(None),
+                unique_violated: Cell::new(false),
             })
         })
         .expect("TupleSort main context construction is infallible");
@@ -1613,10 +1743,15 @@ impl Tuplesort {
     pub fn reset(&mut self) -> PgResult<()> {
         self.0.with_mut(|st| {
             st.updatemax();
-            // C tuplesort_reset -> tuplesort_free: the "ended" trace line.
-            st.trace_free();
-            if let Some(ts) = st.tapes.take() {
+            // C tuplesort_reset -> tuplesort_free: the "ended" trace line
+            // after the tapes close.
+            let space = st.trace_free_space();
+            if let Some(mut ts) = st.tapes.take() {
+                ts.release_outstanding(st.mcx);
                 ts.tapeset.close()?;
+            }
+            if let Some(space) = space {
+                st.trace_free_log(space);
             }
             st.reset_tuplecontext();
             st.memtuples.clear();
@@ -1627,6 +1762,8 @@ impl Tuplesort {
                     .map_err(|_| Box::new(st.mcx.oom(INITIAL_MEMTUPSIZE * mem::size_of::<SortTuple>())))?;
                 st.avail_mem -= memtuples_space(st.memtuples.capacity());
             }
+            // Deliberate divergence: C tuplesort_reset/begin_batch (tuplesort.c:1019,
+            // :751) never zero tupleMem, over-crediting the next batch's spill.
             st.tuple_mem = 0;
             st.status = TupSortStatus::Initial;
             st.bounded = false;
@@ -1641,7 +1778,6 @@ impl Tuplesort {
             st.tie_dirty = false;
             st.rowref_mode = false;
             st.rowref_missing = false;
-            st.abbrev_next = 10;
             st.recompute_put_watermark();
             Ok(())
         })
@@ -1959,7 +2095,16 @@ impl Tuplesort {
                 panic!("compare_index_tuples on a non-index tuplesort")
             };
             for nkey in 1..=(*nkeys as i16) {
-                let key = &st.sort_keys[nkey as usize - 1];
+                let mut key = st.sort_keys[nkey as usize - 1];
+                // C builds a non-abbreviated SortSupport for the merge
+                // (nbtsort.c:1181); key 0 may still hold the abbreviated
+                // comparator, which is meaningless over full datums.
+                if nkey == 1 {
+                    if let Some(abbrev) = &st.abbrev {
+                        key.comparator = abbrev.full_comparator;
+                    }
+                }
+                let key = &key;
                 let (mut isnull1, mut isnull2) = (false, false);
                 // SAFETY: live images under this sort's descriptor (fn contract).
                 let (d1, d2) = unsafe {
@@ -2098,14 +2243,26 @@ impl Tuplesort {
         self.0.with_mut(|st| {
             if trace_sort() {
                 trace_log(format!(
-                    "performsort of worker {TRACE_WORKER} starting: {}",
+                    "performsort of worker {} starting: {}",
+                    st.worker,
                     pg_rusage_show(&st.ru_start).as_str()
                 ));
             }
             match st.status {
                 TupSortStatus::Initial => {
-                    st.sort_memtuples()?;
-                    st.status = TupSortStatus::SortedInMem;
+                    if st.shared.is_none() {
+                        st.sort_memtuples()?;
+                        st.status = TupSortStatus::SortedInMem;
+                    } else if st.is_worker() {
+                        // Workers still dump to tape; one run needs no merge.
+                        st.inittapes(false)?;
+                        st.dumptuples(true)?;
+                        st.worker_nomergeruns()?;
+                        st.status = TupSortStatus::SortedOnTape;
+                    } else {
+                        st.leader_takeover_tapes()?;
+                        st.mergeruns()?;
+                    }
                 }
                 TupSortStatus::Bounded => st.sort_bounded_heap()?,
                 TupSortStatus::BuildRuns => {
@@ -2130,12 +2287,14 @@ impl Tuplesort {
                 let rusage = pg_rusage_show(&st.ru_start);
                 match (&st.status, &st.tapes) {
                     (TupSortStatus::FinalMerge, Some(ts)) => trace_log(format!(
-                        "performsort of worker {TRACE_WORKER} done (except {}-way final merge): {}",
+                        "performsort of worker {} done (except {}-way final merge): {}",
+                        st.worker,
                         ts.n_input_tapes(),
                         rusage.as_str()
                     )),
                     _ => trace_log(format!(
-                        "performsort of worker {TRACE_WORKER} done: {}",
+                        "performsort of worker {} done: {}",
+                        st.worker,
                         rusage.as_str()
                     )),
                 }
@@ -2455,6 +2614,9 @@ fn datum_put_slow<'m>(
             key0,
         );
         if compare <= 0 {
+            if compare == 0 && st.tie_track {
+                st.tie_dirty = true;
+            }
             cfi()?;
         } else {
             st.puttuple_bounded_replace(SortTuple {
@@ -2471,6 +2633,34 @@ fn datum_put_slow<'m>(
 }
 
 impl<'m> TuplesortData<'m> {
+    /// C `WORKER(state)`.
+    #[inline]
+    pub(crate) fn is_worker(&self) -> bool {
+        self.shared.is_some() && self.worker != -1
+    }
+
+    /// C `LEADER(state)`.
+    #[inline]
+    pub(crate) fn is_leader(&self) -> bool {
+        self.shared.is_some() && self.worker == -1
+    }
+
+    /// tuplesort_begin_common's coordinate arms (tuplesort.c:716-737).
+    fn set_coordinate(&mut self, coordinate: &SortCoordinate) {
+        self.shared = Some(Arc::clone(&coordinate.sharedsort));
+        if coordinate.is_worker {
+            // worker_get_identifier: distinct, gapless ordinals.
+            let mut st = coordinate.sharedsort.lock();
+            self.worker = st.current_worker;
+            st.current_worker += 1;
+            self.n_participants = -1;
+        } else {
+            self.worker = -1;
+            self.n_participants = coordinate.n_participants;
+            debug_assert!(self.n_participants >= 1);
+        }
+    }
+
     /// `tuplesort_puttuple_common`; the useAbbrev arm lives in puttuple_full
     /// (tuplen==0 puts are by-value datums, never abbreviated).
     /// SortTuple fields arrive as scalars (registers), not by-ref like C's
@@ -2528,7 +2718,7 @@ impl<'m> TuplesortData<'m> {
                     datum1 = self.abbrev_datum1(datum1);
                 }
                 if self.memtuples.len() >= self.memtuples.capacity() - 1 {
-                    self.grow_memtuples();
+                    self.grow_memtuples()?;
                     debug_assert!(self.memtuples.len() < self.memtuples.capacity());
                 }
                 let len = self.memtuples.len();
@@ -2578,7 +2768,7 @@ impl<'m> TuplesortData<'m> {
     #[cold]
     #[inline(never)]
     fn spill_to_tape(&mut self) -> PgResult<()> {
-        self.inittapes()?;
+        self.inittapes(true)?;
         self.dumptuples(false)
     }
 
@@ -2636,8 +2826,8 @@ impl<'m> TuplesortData<'m> {
         false
     }
 
-    /// `removeabbrev_heap`/`removeabbrev_datum`: refetch original datum1 for
-    /// every stored tuple (index/cluster variants never arm).
+    /// `removeabbrev_heap`/`_datum`/`_index`/`_cluster`: refetch original
+    /// datum1 for every stored tuple.
     #[cold]
     #[inline(never)]
     fn remove_abbrev(&mut self) {
@@ -2657,29 +2847,62 @@ impl<'m> TuplesortData<'m> {
                     stup.datum1 = Datum::from_usize(stup.tuple as usize);
                 }
             }
-            _ => unreachable!("abbreviation armed on a non-heap/datum sort"),
+            SortVariant::Index { tup_desc, .. } => {
+                for stup in memtuples.iter_mut() {
+                    // SAFETY: live tuplecontext images formed under this descriptor.
+                    stup.datum1 = unsafe {
+                        nbtree::itup::index_getattr(
+                            stup.tuple.cast_const().cast(), 1, tup_desc, &mut stup.isnull1,
+                        )
+                    };
+                }
+            }
+            SortVariant::Cluster { tup_desc, attnums, .. } => {
+                for stup in memtuples.iter_mut() {
+                    // SAFETY: blobs written by putheaptuple under this descriptor.
+                    stup.datum1 = unsafe {
+                        let ta = cluster_tuple_of(stup.tuple);
+                        ::types_tuple::heap_getattr(&ta, attnums[0] as i32, tup_desc, &mut stup.isnull1)
+                    };
+                }
+            }
+            SortVariant::IndexHash { .. } => unreachable!("abbreviation armed on a hash index sort"),
         }
     }
 
     /// `tuplesort_updatemax`: disk usage dominates memory usage.
     /// C tuplesort_free's trace_sort arm (tuplesort.c:918): the "ended"
     /// line, with the tape set's block count or the in-memory KB figure.
-    pub(crate) fn trace_free(&self) {
+    /// C tuplesort_free's spaceUsed (tuplesort.c:903-906), read before the
+    /// tapes close; None when trace_sort is off.
+    pub(crate) fn trace_free_space(&self) -> Option<(bool, i64)> {
         if !trace_sort() {
-            return;
+            return None;
         }
+        Some(match &self.tapes {
+            Some(ts) => (true, ts.tapeset.blocks()),
+            None => (false, (self.allowed_mem - self.avail_mem + 1023) / 1024),
+        })
+    }
+
+    /// The "ended" LOG line (tuplesort.c:918-927), after LogicalTapeSetClose.
+    pub(crate) fn trace_free_log(&self, (on_disk, space): (bool, i64)) {
         let rusage = pg_rusage_show(&self.ru_start);
-        match &self.tapes {
-            Some(ts) => trace_log(format!(
-                "external sort of worker {TRACE_WORKER} ended, {} disk blocks used: {}",
-                ts.tapeset.blocks(),
+        if on_disk {
+            let what = if self.shared.is_none() { "external sort" } else { "parallel external sort" };
+            trace_log(format!(
+                "{what} of worker {} ended, {space} disk blocks used: {}",
+                self.worker,
                 rusage.as_str()
-            )),
-            None => trace_log(format!(
-                "internal sort of worker {TRACE_WORKER} ended, {} KB used: {}",
-                (self.allowed_mem - self.avail_mem + 1023) / 1024,
+            ))
+        } else {
+            let what =
+                if self.shared.is_none() { "internal sort" } else { "unperformed parallel sort" };
+            trace_log(format!(
+                "{what} of worker {} ended, {space} KB used: {}",
+                self.worker,
                 rusage.as_str()
-            )),
+            ))
         }
     }
 
@@ -2812,12 +3035,12 @@ impl<'m> TuplesortData<'m> {
 
     /// `grow_memtuples`; chunk space approximated as capacity * sizeof(SortTuple).
     #[inline(never)]
-    fn grow_memtuples(&mut self) -> bool {
+    fn grow_memtuples(&mut self) -> PgResult<bool> {
         let memtupsize = self.memtuples.capacity();
         let mem_now_used = self.allowed_mem - self.avail_mem;
 
         if !self.grow_memtuples {
-            return false;
+            return Ok(false);
         }
 
         let newmemtupsize = if mem_now_used <= self.avail_mem {
@@ -2829,12 +3052,8 @@ impl<'m> TuplesortData<'m> {
             }
         } else {
             let grow_ratio = self.allowed_mem as f64 / mem_now_used as f64;
-            let mut newsize = (memtupsize as f64 * grow_ratio) as usize;
-            newsize = newsize.min(i32::MAX as usize);
+            let newsize = ((memtupsize as f64 * grow_ratio) as usize).min(i32::MAX as usize);
             self.grow_memtuples = false;
-            if newsize < memtupsize + 1 {
-                newsize = memtupsize + 1;
-            }
             newsize
         };
 
@@ -2843,7 +3062,7 @@ impl<'m> TuplesortData<'m> {
                 < ((newmemtupsize - memtupsize) * mem::size_of::<SortTuple>()) as i64
         {
             self.grow_memtuples = false;
-            return false;
+            return Ok(false);
         }
 
         self.avail_mem += memtuples_space(memtupsize);
@@ -2851,11 +3070,10 @@ impl<'m> TuplesortData<'m> {
         // MaxAllocSize (1GB), so this must bypass the allocator's palloc
         // ceiling via the explicit huge entry point.
         let add = newmemtupsize - self.memtuples.len();
-        ::mcx::vec_reserve_huge(&mut self.memtuples, add)
-            .expect("grow_memtuples: huge memtuples repalloc failed");
+        ::mcx::vec_reserve_huge(&mut self.memtuples, add)?;
         self.avail_mem -= memtuples_space(self.memtuples.capacity());
         debug_assert!(!self.lackmem());
-        true
+        Ok(true)
     }
 
     #[inline]
@@ -2957,7 +3175,8 @@ impl<'m> TuplesortData<'m> {
     /// array is restored and re-sorted on the exact pg_qsort path — C tie
     /// order holds unconditionally.
     fn mksort_heap(&self, tuples: &mut [SortTuple]) -> PgResult<()> {
-        let mut scratch: PgVec<'_, SortTuple> = PgVec::new_in(self.mcx);
+        // memtuples is a huge allocation (repalloc_huge); so is its copy.
+        let mut scratch: PgVec<'_, SortTuple> = ::mcx::vec_with_capacity_huge_in(self.mcx, tuples.len())?;
         scratch.extend_from_slice(tuples);
         let ctx0 = CmpCtx {
             mcx: self.mcx,
@@ -2967,6 +3186,7 @@ impl<'m> TuplesortData<'m> {
             abbrev: &self.abbrev,
             variant: &self.variant,
             unique_violation: &self.unique_violation,
+            violated: &self.unique_violated,
         };
         let tied = if tuples.iter().any(|t| t.isnull1) {
             dispatch_cmp!(ctx0, |cmp| self.mksort_level0(tuples, cmp))?

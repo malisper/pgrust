@@ -141,7 +141,7 @@ pub(crate) fn fc_page_header(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo)
 
     // SAFETY: the arming context outlives this call.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
-    let tupdesc = composite_tupdesc(mcx, flinfo)?;
+    let tupdesc = composite_tupdesc(mcx, flinfo, fcinfo)?;
 
     let mut values = [Datum::null(); 9];
     let nulls = [false; 9];
@@ -154,8 +154,8 @@ pub(crate) fn fc_page_header(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo)
     } else {
         values[0] = Datum::from_u64(lsn);
     }
-    values[1] = Datum::from_i16(pd_checksum(b) as i16);
-    values[2] = Datum::from_i16(pd_flags(b) as i16);
+    values[1] = Datum::from_u16(pd_checksum(b));
+    values[2] = Datum::from_u16(pd_flags(b));
 
     // pageinspect >= 1.10 uses int4 instead of int2 for those fields.
     match tupdesc.attr(3).atttypid {

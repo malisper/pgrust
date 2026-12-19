@@ -23,7 +23,7 @@ use parser_small1::{
     free_parsestate, make_parsestate, setup_parse_fixed_parameters, ParseExprKind, ParseState,
 };
 use types_core::Oid;
-use types_error::PgResult;
+use types_error::{PgError, PgResult};
 use types_nodes::nodes_enums::CmdType;
 use types_nodes::parsenodes::{Query, QuerySource};
 use types_nodes::primnodes::{FromExpr, VarReturningType};
@@ -42,7 +42,7 @@ seam_core::tap!(
         query: &'a mut Query<'mcx>,
         jstate: &'a queryjumble::JumbleState<'mcx>,
         source_text: &'a str,
-    )
+    ) -> PgResult<()>
 );
 
 pub fn init_seams() {
@@ -53,6 +53,7 @@ pub fn init_seams() {
     analyze_seams::parse_analyze_plpgsql::set(parse_analyze_plpgsql);
     analyze_seams::analyze_requires_snapshot::set(analyze_requires_snapshot);
     analyze_seams::parse_sub_analyze::set(parse_sub_analyze);
+    analyze_seams::transform_stmt_child::set(transform_stmt_child);
 }
 
 pub fn parse_analyze_fixedparams<'a, 'mcx>(
@@ -79,7 +80,7 @@ pub fn parse_analyze_fixedparams<'a, 'mcx>(
 
     if tap_post_parse_analyze::is_installed() && queryjumble::IsQueryIdEnabled() {
         let js = queryjumble::JumbleQuery(mcx, &mut query)?;
-        tap_post_parse_analyze::call_if(|f| f(&mut query, &js, source_text));
+        tap_post_parse_analyze::call_if_or(Ok(()), |f| f(&mut query, &js, source_text))?;
     } else if queryjumble::IsQueryIdEnabled() {
         queryjumble::JumbleQueryDiscard(mcx, &mut query)?;
     }
@@ -100,6 +101,7 @@ pub fn parse_analyze_sql_fn<'a, 'mcx>(
     argnames: &'a [&'a str],
     input_collation: Oid,
     query_env: QueryEnvHandle,
+    analyze_hooks: bool,
 ) -> PgResult<Query<'mcx>> {
     let mut pstate = make_parsestate(mcx, None);
     pstate.p_sourcetext = Some(source_text.as_bytes());
@@ -116,9 +118,14 @@ pub fn parse_analyze_sql_fn<'a, 'mcx>(
 
     let mut query = transformTopLevelStmt(mcx, &mut pstate, parse_tree)?;
 
+    if !analyze_hooks {
+        free_parsestate(pstate)?;
+        return Ok(query);
+    }
+
     if tap_post_parse_analyze::is_installed() && queryjumble::IsQueryIdEnabled() {
         let js = queryjumble::JumbleQuery(mcx, &mut query)?;
-        tap_post_parse_analyze::call_if(|f| f(&mut query, &js, source_text));
+        tap_post_parse_analyze::call_if_or(Ok(()), |f| f(&mut query, &js, source_text))?;
     } else if queryjumble::IsQueryIdEnabled() {
         queryjumble::JumbleQueryDiscard(mcx, &mut query)?;
     }
@@ -155,7 +162,9 @@ pub fn transform_stmt_sql_fn<'a, 'mcx>(
 
     let query = transformStmt(mcx, &mut pstate, stmt)?;
 
-    free_parsestate(pstate)?;
+    if query.commandType != CmdType::CMD_UTILITY {
+        free_parsestate(pstate)?;
+    }
 
     Ok(query)
 }
@@ -173,7 +182,7 @@ pub fn parse_analyze_varparams<'a, 'mcx>(
     pstate.p_sourcetext = Some(source_text.as_bytes());
 
     let parstate = parser_small1::VarParamState {
-        param_types: std::rc::Rc::new(core::cell::RefCell::new(param_types.to_vec())),
+        param_types: std::rc::Rc::new(core::cell::RefCell::new(::mcx::std_vec_from_slice("parser", &param_types)?)),
     };
     parser_small1::setup_parse_variable_parameters(&mut pstate, parstate.clone());
 
@@ -198,7 +207,7 @@ pub fn parse_analyze_varparams<'a, 'mcx>(
 
     if tap_post_parse_analyze::is_installed() && queryjumble::IsQueryIdEnabled() {
         let js = queryjumble::JumbleQuery(mcx, &mut query)?;
-        tap_post_parse_analyze::call_if(|f| f(&mut query, &js, source_text));
+        tap_post_parse_analyze::call_if_or(Ok(()), |f| f(&mut query, &js, source_text))?;
     } else if queryjumble::IsQueryIdEnabled() {
         queryjumble::JumbleQueryDiscard(mcx, &mut query)?;
     }
@@ -236,7 +245,7 @@ pub fn parse_analyze_plpgsql<'a, 'mcx>(
 
     if tap_post_parse_analyze::is_installed() && queryjumble::IsQueryIdEnabled() {
         let js = queryjumble::JumbleQuery(mcx, &mut query)?;
-        tap_post_parse_analyze::call_if(|f| f(&mut query, &js, source_text));
+        tap_post_parse_analyze::call_if_or(Ok(()), |f| f(&mut query, &js, source_text))?;
     } else if queryjumble::IsQueryIdEnabled() {
         queryjumble::JumbleQueryDiscard(mcx, &mut query)?;
     }
@@ -265,6 +274,16 @@ pub fn parse_sub_analyze<'mcx>(
 
     free_parsestate(pstate)?;
     Ok(query)
+}
+
+pub fn transform_stmt_child<'a, 'mcx>(
+    mcx: Mcx<'mcx>,
+    parse_tree: Node<'mcx>,
+    parent_parse_state: &'a ParseState<'a, 'mcx>,
+) -> PgResult<(Query<'mcx>, ParseState<'a, 'mcx>)> {
+    let mut pstate = make_parsestate(mcx, Some(parent_parse_state));
+    let query = transformStmt(mcx, &mut pstate, parse_tree)?;
+    Ok((query, pstate))
 }
 
 pub fn transformTopLevelStmt<'mcx>(
@@ -438,10 +457,10 @@ fn transformCallStmt<'mcx>(
         None => expanded,
         Some(modes) => {
             if modes.len() != expanded.len() {
-                panic!(
+                return Err(Box::new(PgError::error(format!(
                     "proargmodes is not a 1-D char array of length {} or it contains nulls",
                     expanded.len()
-                );
+                ))));
             }
             let mut inargs = types_nodes::NodeList::nil();
             for (i, n) in expanded.iter().enumerate() {
@@ -454,7 +473,12 @@ fn transformCallStmt<'mcx>(
                         // (exprType, Param dno reads), so the node is shared.
                         outargs.lappend(mcx, n)?;
                     }
-                    m => panic!("invalid argmode {m} for procedure"),
+                    m => {
+                        return Err(Box::new(PgError::error(format!(
+                            "invalid argmode {} for procedure",
+                            m as u8 as char
+                        ))))
+                    }
                 }
             }
             inargs

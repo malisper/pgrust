@@ -75,7 +75,11 @@ impl std::hash::Hasher for GucNameHasher {
         }
     }
     fn finish(&self) -> u64 {
-        self.0 as u64
+        // The table takes a bucket from the hash's low bits and each slot's tag from its top 7: the u32 zero-extended
+        // gave every name tag 0, so a lookup or insert compared its key against every full slot of the probed group. A
+        // multiply by an odd constant spreads all 32 bits into the top ones and keeps the low bits a bijection of the
+        // u32's low bits (the same buckets as before).
+        (self.0 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
     }
 }
 
@@ -83,5 +87,52 @@ impl std::hash::BuildHasher for GucNameHasherBuilder {
     type Hasher = GucNameHasher;
     fn build_hasher(&self) -> GucNameHasher {
         GucNameHasher(0)
+    }
+}
+
+// hash_seq_search order over guc_hashtab (guc.c:974, dynahash): buckets
+// ascending, chains in insertion order. C's 18.6 core tables size it at
+// 512 buckets and never split it; pinned rather than derived from len(),
+// which also counts the pgrust-only variables.
+pub const C_GUC_HASH_NBUCKETS: u32 = 512;
+
+pub fn hash_seq_order(reg: &crate::registry::GucRegistry) -> Vec<usize> {
+    let mut keyed: Vec<(u32, usize)> = Vec::new();
+    let _ = keyed.try_reserve(reg.len());
+    for idx in 0..reg.len() {
+        let gen = reg[idx].gen();
+        if gen.status & crate::model::GUC_REMOVED != 0 {
+            continue;
+        }
+        keyed.push((guc_name_hash(gen.name.as_ref()) & (C_GUC_HASH_NBUCKETS - 1), idx));
+    }
+    keyed.sort_unstable();
+    let mut out = Vec::new();
+    let _ = out.try_reserve(keyed.len());
+    for (_, idx) in keyed {
+        out.push(idx);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::hash::BuildHasher;
+
+    use super::GucNameHasherBuilder;
+
+    #[test]
+    fn the_names_tags_spread_over_the_top_bits() {
+        let names: Vec<String> = guc_tables::all_settings().map(|s| super::fold_name(s.name())).collect();
+        assert!(names.len() > 300, "the built-ins: {}", names.len());
+        let mut tags = [0u32; 128];
+        for n in &names {
+            let h = GucNameHasherBuilder.hash_one(n.as_str());
+            tags[(h >> 57) as usize] += 1;
+            assert_eq!(h, GucNameHasherBuilder.hash_one(n.to_ascii_uppercase().as_str()), "{n}: case-blind");
+        }
+        let used = tags.iter().filter(|&&c| c != 0).count();
+        // a uniform spread of ~450 names over 128 tags uses ~120; the zero-extended u32 used 1
+        assert!(used > 100, "{used} of 128 tags used");
     }
 }

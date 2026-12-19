@@ -2,14 +2,13 @@
 //! the crate root. recv/send ride the binary-wire fmgr frame
 //! (types_fmgr::wire).
 
-use alloc::borrow::Cow;
-use alloc::string::String;
 
 use ::datum::Datum;
 use ::types_core::Oid;
 use ::types_error::PgResult;
 use ::types_fmgr::{
-    varlena_result, FmgrBuiltin, FmgrInfo, FunctionCallInfoBaseData as Fcinfo, PGFunction,
+    varlena_result, FmgrBuiltin, FmgrInfo, FunctionCallInfoBaseData as Fcinfo, OutInto, PGFunction,
+    OUT_CHARS_BOOL,
 };
 
 pub fn fc_boolrecv(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
@@ -24,23 +23,26 @@ pub fn fc_boolsend(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgRes
     Ok(varlena_result(crate::boolsend(mcx, a.value.as_bool())?))
 }
 
-fn in_arg<'a>(fcinfo: &'a Fcinfo) -> Cow<'a, str> {
+// Raw server-encoding bytes: C quotes the cstring as-is in its message.
+fn in_arg<'a>(fcinfo: &'a Fcinfo) -> &'a [u8] {
     // SAFETY: catalog arg 0 of boolin is cstring (typlen -2).
-    let s = unsafe { fcinfo.arg_cstring(0) };
-    String::from_utf8_lossy(s.to_bytes())
+    unsafe { fcinfo.arg_cstring(0) }.to_bytes()
 }
 
 pub fn fc_boolin(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
     let s = in_arg(fcinfo);
     // SAFETY: context, if set, rides per the ErrorSaveNode contract for this call.
     let esc = unsafe { fcinfo.soft_error_context() };
-    Ok(Datum::from_bool(crate::boolin(&s, esc)?))
+    Ok(Datum::from_bool(crate::boolin(s, esc)?))
 }
 
-pub fn fc_boolout(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    let [a] = fcinfo.args_n::<1>();
-    let b = a.value.as_bool();
-    Ok(::types_fmgr::cstring_scratch(flinfo, "boolout", &[crate::boolout(b)]))
+
+pub fn fc_boolout(_flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
+    let b = fcinfo.args_n::<1>()[0].value.as_bool();
+    ::types_fmgr::out_cstring(fcinfo, 2, |buf| {
+        buf[0] = crate::boolout(b);
+        1
+    })
 }
 
 macro_rules! fc_bool2 {
@@ -117,15 +119,16 @@ fn bool_non_agg_context() -> alloc::boxed::Box<::types_error::PgError> {
 fn bool_agg_common(fcinfo: &mut Fcinfo, inverse: bool) -> PgResult<Datum> {
     use crate::BoolAggState;
     let [a, b] = *fcinfo.args_n::<2>();
+    let val = if b.isnull { None } else { Some(b.value.as_bool()) };
+    // bool.c:370: the NULL-state elog precedes any aggregate-context check.
+    if inverse && a.isnull {
+        return crate::bool_accum_inv(None, val).map(|_| unreachable!());
+    }
     // SAFETY: fcinfo.context is the executor's live AggStateNode.
     let Some(agg_mcx) = (unsafe { fcinfo.agg_context() }) else {
         return Err(bool_non_agg_context());
     };
-    let val = if b.isnull { None } else { Some(b.value.as_bool()) };
     let stp: *mut BoolAggState = if a.isnull {
-        if inverse {
-            return crate::bool_accum_inv(None, val).map(|_| unreachable!());
-        }
         let layout = core::alloc::Layout::new::<BoolAggState>();
         let raw = ::mcx::Allocator::allocate(&agg_mcx, layout)
             .map_err(|_| agg_mcx.oom(layout.size()))?;
@@ -207,3 +210,15 @@ pub const BOOL_BUILTINS: &[FmgrBuiltin] = &[
     b(6417, "hashbool", 1, fc_hashbool),
     b(6418, "hashboolextended", 2, fc_hashboolextended),
 ];
+
+// boolout into the caller's buffer (printtup, COPY TO).
+fn bool_bound(_: Datum) -> Option<usize> {
+    Some(1)
+}
+unsafe fn bool_render(v: Datum, dst: *mut u8) -> PgResult<usize> {
+    // SAFETY: the caller's 1 writable byte (bool_bound).
+    unsafe { *dst = crate::boolout(v.as_bool()) };
+    Ok(1)
+}
+
+pub static BOOL_OUT_INTO: &[OutInto] = &[OutInto { foid: 1243, bound: bool_bound, render: bool_render, chars: Some(OUT_CHARS_BOOL) }];

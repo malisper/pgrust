@@ -12,7 +12,7 @@ use types_core::{
     INVALID_PROC_NUMBER, NAMEDATALEN,
 };
 use types_error::PgResult;
-use types_storage::storage::{SyncCell, NUM_AUXILIARY_PROCS};
+use types_storage::storage::SyncCell;
 
 pub use backend_status_seams::BackendState;
 
@@ -51,6 +51,7 @@ pub struct PgBackendStatus {
     pub st_ssl: SyncCell<bool>,
     pub st_sslstatus: PgBackendSSLStatus,
     pub st_gss: SyncCell<bool>,
+    pub st_gssstatus: SyncCell<PgBackendGSSStatus>,
     pub st_state: SyncCell<BackendState>,
     pub st_appname: SyncCell<[u8; NAMELEN]>,
     pub st_progress_command: SyncCell<i32>,
@@ -58,6 +59,42 @@ pub struct PgBackendStatus {
     pub st_progress_param: [SyncCell<i64>; PGSTAT_NUM_PROGRESS_PARAM],
     pub st_query_id: SyncCell<i64>,
     pub st_plan_id: SyncCell<i64>,
+    /// pgrust-only: the backend_type a standing (pool) worker thread shows
+    /// while it serves one parallel operation — C's parallel workers are
+    /// bgworkers registered as "parallel worker" (parallel.c
+    /// bgw_type) for the operation's lifetime; a pool thread has no
+    /// registry slot, so the view reads this instead. `None` = look the
+    /// bgworker registry up by pid, as C does.
+    pub st_bgw_type_override: SyncCell<Option<&'static str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PgBackendGSSStatus {
+    pub authenticated: bool,
+    pub encrypted: bool,
+    pub delegated: bool,
+    pub principal: [u8; NAMELEN],
+}
+
+impl PgBackendGSSStatus {
+    const ZERO: Self = Self {
+        authenticated: false,
+        encrypted: false,
+        delegated: false,
+        principal: [0; NAMELEN],
+    };
+
+    fn from_port(port: &types_startup::Port) -> Self {
+        match &port.gss {
+            Some(gss) => Self {
+                authenticated: gss.authenticated,
+                encrypted: gss.encrypted,
+                delegated: gss.delegated,
+                principal: str_to_name(gss.principal.as_deref().unwrap_or("")),
+            },
+            None => Self::ZERO,
+        }
+    }
 }
 
 // PgBackendSSLStatus (backend_status.h); contents only meaningful while
@@ -134,7 +171,7 @@ pub fn swap_my_beentry(saved: &mut Option<&'static PgBackendStatus>) {
 }
 
 fn NumBackendStatSlots() -> i32 {
-    g::MaxBackends() + NUM_AUXILIARY_PROCS
+    g::MaxBackends() + g::NumAuxiliaryProcs()
 }
 
 fn track_activities() -> bool {
@@ -220,10 +257,32 @@ fn write_activity(slot: i32, s: &[u8]) {
     }
 }
 
+pub fn own_activity_for_crash_report(out: &mut [u8]) -> usize {
+    let Some(entry) = MY_BE_ENTRY.try_with(Cell::get).ok().flatten() else { return 0 };
+    let Some(buf) = BACKEND_ACTIVITY_BUFFER.get() else { return 0 };
+    if entry.slot < 0 || (entry.slot as usize + 1) * buf.query_size > buf.total {
+        return 0;
+    }
+    // SAFETY: slot range checked above; writers only shorten at a NUL; no allocation or lock (signal handler caller).
+    let src = unsafe { buf.base.add(entry.slot as usize * buf.query_size) };
+    let mut n = 0;
+    while n < out.len() && n < buf.query_size - 1 {
+        // SAFETY: n < query_size, inside the slot.
+        let b = unsafe { *src.add(n) };
+        if b == 0 {
+            break;
+        }
+        out[n] = if (32..=127).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t') { b } else { b'?' };
+        n += 1;
+    }
+    n
+}
+
 fn read_activity(slot: i32) -> Vec<u8> {
     let qsize = BACKEND_ACTIVITY_BUFFER.get().unwrap().query_size;
     let src = activity_ptr(slot);
-    let mut out = Vec::with_capacity(qsize);
+    let mut out = Vec::new();
+    let _ = out.try_reserve(qsize);
     // SAFETY: src has qsize bytes; concurrent writes only shorten at a NUL.
     unsafe {
         for i in 0..qsize - 1 {
@@ -249,17 +308,35 @@ fn bytes_to_name(b: &[u8]) -> [u8; NAMELEN] {
     out
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct NameBytes([u8; NAMELEN]);
+
+impl NameBytes {
+    pub fn as_bytes(&self) -> &[u8] {
+        let len = self.0.iter().position(|&b| b == 0).unwrap_or(NAMELEN - 1);
+        &self.0[..len]
+    }
+}
+
 fn name_to_string(name: &[u8; NAMELEN]) -> String {
     let len = name.iter().position(|&b| b == 0).unwrap_or(NAMELEN - 1);
     String::from_utf8_lossy(&name[..len]).into_owned()
 }
 
+// C's sizeof(PgBackendStatus) / sizeof(PgBackendSSLStatus) (backend_status.h,
+// 64-bit): the ShmemIndex rows carry C's sizes, not the Rust layouts'.
+pub const C_SIZEOF_PG_BACKEND_STATUS: usize = 440;
+pub const C_SIZEOF_PG_BACKEND_SSL_STATUS: usize = 324;
+
 pub fn BackendStatusShmemSize() -> PgResult<usize> {
     let slots = NumBackendStatSlots() as usize;
-    let mut size = shmem::mul_size(std::mem::size_of::<PgBackendStatus>(), slots)?;
+    let mut size = shmem::mul_size(C_SIZEOF_PG_BACKEND_STATUS, slots)?;
     size = shmem::add_size(size, shmem::mul_size(NAMELEN, slots)?)?;
     size = shmem::add_size(size, shmem::mul_size(NAMELEN, slots)?)?;
     size = shmem::add_size(size, shmem::mul_size(query_size(), slots)?)?;
+    if cfg!(feature = "ssl") {
+        size = shmem::add_size(size, shmem::mul_size(C_SIZEOF_PG_BACKEND_SSL_STATUS, slots)?)?;
+    }
     Ok(size)
 }
 
@@ -269,9 +346,30 @@ pub fn BackendStatusShmemInit() -> PgResult<()> {
     }
     let slots = NumBackendStatSlots();
     let qsize = query_size();
+    // backend_status.c:124-200: every buffer is a named ShmemInitStruct; the
+    // status array and SSL buffer stay Rust-side, their C-sized rows are
+    // registered so pg_shmem_allocations lists them.
+    shmem::ShmemInitStruct(
+        "Backend Status Array",
+        shmem::mul_size(C_SIZEOF_PG_BACKEND_STATUS, slots as usize)?,
+    )?;
+    shmem::ShmemInitStruct(
+        "Backend Application Name Buffer",
+        shmem::mul_size(NAMELEN, slots as usize)?,
+    )?;
+    shmem::ShmemInitStruct(
+        "Backend Client Host Name Buffer",
+        shmem::mul_size(NAMELEN, slots as usize)?,
+    )?;
     let total = shmem::mul_size(qsize, slots as usize)?;
-    let base = shmem::ShmemAlloc(total)?;
+    let (base, _) = shmem::ShmemInitStruct("Backend Activity Buffer", total)?;
     let _ = BACKEND_ACTIVITY_BUFFER.set(ActivityBuffer { base, query_size: qsize, total });
+    if cfg!(feature = "ssl") {
+        shmem::ShmemInitStruct(
+            "Backend SSL Status Buffer",
+            shmem::mul_size(C_SIZEOF_PG_BACKEND_SSL_STATUS, slots as usize)?,
+        )?;
+    }
 
     let array: Vec<PgBackendStatus> = (0..slots)
         .map(|slot| PgBackendStatus {
@@ -279,6 +377,7 @@ pub fn BackendStatusShmemInit() -> PgResult<()> {
             slot,
             st_procpid: SyncCell::new(0),
             st_backendType: SyncCell::new(BackendType::Invalid),
+            st_bgw_type_override: SyncCell::new(None),
             st_proc_start_timestamp: SyncCell::new(0),
             st_xact_start_timestamp: SyncCell::new(0),
             st_activity_start_timestamp: SyncCell::new(0),
@@ -290,6 +389,7 @@ pub fn BackendStatusShmemInit() -> PgResult<()> {
             st_ssl: SyncCell::new(false),
             st_sslstatus: PgBackendSSLStatus::zeroed(),
             st_gss: SyncCell::new(false),
+            st_gssstatus: SyncCell::new(PgBackendGSSStatus::ZERO),
             st_state: SyncCell::new(BackendState::STATE_UNDEFINED),
             st_appname: SyncCell::new([0; NAMELEN]),
             st_progress_command: SyncCell::new(PROGRESS_COMMAND_INVALID),
@@ -316,6 +416,7 @@ pub fn BackendStatusShmemResetAfterCrash() {
         unsafe {
             e.st_procpid.set(0);
             e.st_backendType.set(BackendType::Invalid);
+            e.st_bgw_type_override.set(None);
             e.st_proc_start_timestamp.set(0);
             e.st_xact_start_timestamp.set(0);
             e.st_activity_start_timestamp.set(0);
@@ -392,6 +493,7 @@ pub fn pgstat_bestart_initial() -> PgResult<()> {
     unsafe {
         beentry.st_procpid.set(g::MyProcPid());
         beentry.st_backendType.set(miscinit::GetMyBackendType());
+        beentry.st_bgw_type_override.set(None);
         beentry.st_proc_start_timestamp.set(g::MyStartTimestamp());
         beentry.st_activity_start_timestamp.set(0);
         beentry.st_state_start_timestamp.set(0);
@@ -417,8 +519,7 @@ pub fn pgstat_bestart_initial() -> PgResult<()> {
 
 // USE_SSL arm live when the `ssl` feature is on and the target builds
 // vendored OpenSSL (everything but wasm32); the !USE_SSL arm leaves the SSL
-// block zeroed as C does. No ENABLE_GSS arm in this build (gss stays false,
-// as C built without gssapi).
+// block zeroed as C does.
 #[cfg(all(feature = "ssl", not(target_family = "wasm")))]
 fn read_ssl_status() -> PgResult<(bool, PgBackendSSLStatus)> {
     let mut ssl = false;
@@ -474,12 +575,16 @@ pub fn pgstat_bestart_security() -> PgResult<()> {
     assert!(g::HaveMyProcPort());
 
     let (ssl, lssl) = read_ssl_status()?;
+    let (gss, lgss) = g::WithMyProcPort(|port| {
+        (port.gss.is_some(), PgBackendGSSStatus::from_port(port))
+    });
 
     begin_write_activity(beentry);
     // SAFETY: own-backend write / cross-backend read serialized by the st_changecount protocol
     unsafe {
         beentry.st_ssl.set(ssl);
-        beentry.st_gss.set(false);
+        beentry.st_gss.set(gss);
+        beentry.st_gssstatus.set(lgss);
         beentry.st_sslstatus.ssl_bits.set(lssl.ssl_bits.get());
         beentry.st_sslstatus.ssl_version.set(lssl.ssl_version.get());
         beentry.st_sslstatus.ssl_cipher.set(lssl.ssl_cipher.get());
@@ -532,6 +637,78 @@ fn pgstat_beshutdown_hook(_code: i32, _arg: usize) {
     unsafe { beentry.st_procpid.set(0) };
     end_write_activity(beentry);
     MY_BE_ENTRY.set(None);
+}
+
+/// One parallel operation served by a standing (pool) worker thread, as C's
+/// pg_stat_activity would show it.
+///
+/// A C parallel worker is a process: registered as bgw_type "parallel
+/// worker" (parallel.c:1408 / the port's parallel::LaunchParallelWorkers
+/// registration), it appears in pg_stat_activity for exactly the span of
+/// the operation (backend_type "parallel worker", leader_pid from its lock
+/// group, the leader's query text via pgstat_report_activity) and vanishes
+/// at exit (pgstat_beshutdown_hook: st_procpid = 0). A pgrust pool thread
+/// keeps one PGPROC and one beentry across many serves, so a serve is
+/// bracketed instead: `begin` shows the entry as a parallel worker,
+/// `Drop` clears the activity and hides it again (the parked thread has
+/// no C counterpart, so it has no row).
+///
+/// `pooled == false` (a launched bgworker, which really exits) is a no-op:
+/// its registry slot already names it and its exit hides it.
+pub struct PoolWorkerServe {
+    pooled: bool,
+}
+
+impl PoolWorkerServe {
+    pub fn begin(pooled: bool) -> PoolWorkerServe {
+        if pooled {
+            if let Some(beentry) = MY_BE_ENTRY.get() {
+                begin_write_activity(beentry);
+                // SAFETY: own-backend write / cross-backend read serialized by the st_changecount protocol
+                unsafe {
+                    beentry.st_procpid.set(g::MyProcPid());
+                    beentry.st_bgw_type_override.set(Some("parallel worker"));
+                    beentry.st_state.set(BackendState::STATE_UNDEFINED);
+                    beentry.st_query_id.set(0);
+                    beentry.st_plan_id.set(0);
+                }
+                end_write_activity(beentry);
+            }
+        }
+        PoolWorkerServe { pooled }
+    }
+}
+
+impl Drop for PoolWorkerServe {
+    fn drop(&mut self) {
+        if self.pooled {
+            pgstat_pool_worker_park();
+        }
+    }
+}
+
+/// Hide a standing (pool) worker thread's entry while it is parked: the
+/// thread has no C counterpart between serves (a C parallel worker has
+/// exited — pgstat_beshutdown_hook's st_procpid = 0), so pg_stat_activity
+/// shows no row. Its own InitPostgres (a warm connect or a first serve)
+/// showed the entry as a plain background worker; `PoolWorkerServe::begin`
+/// shows it again for the next serve. Idempotent.
+pub fn pgstat_pool_worker_park() {
+    let Some(beentry) = MY_BE_ENTRY.get() else { return };
+    begin_write_activity(beentry);
+    // SAFETY: own-backend write / cross-backend read serialized by the st_changecount protocol
+    unsafe {
+        write_activity(beentry.slot, b"");
+        beentry.st_state.set(BackendState::STATE_UNDEFINED);
+        beentry.st_state_start_timestamp.set(0);
+        beentry.st_activity_start_timestamp.set(0);
+        beentry.st_xact_start_timestamp.set(0);
+        beentry.st_query_id.set(0);
+        beentry.st_plan_id.set(0);
+        beentry.st_bgw_type_override.set(None);
+        beentry.st_procpid.set(0);
+    }
+    end_write_activity(beentry);
 }
 
 pub fn pgstat_report_activity(state: BackendState, cmd_str: Option<&str>) {
@@ -674,6 +851,17 @@ pub fn pgstat_get_my_plan_id() -> i64 {
     MY_BE_ENTRY.get().map_or(0, |e| unsafe { e.st_plan_id.get() })
 }
 
+pub fn pgstat_backend_running_by_proc_number(procNumber: ProcNumber) -> bool {
+    let Some(e) = usize::try_from(procNumber).ok().and_then(|i| backend_status_array().get(i)) else {
+        return false;
+    };
+    // SAFETY: own-backend write / cross-backend read serialized by the st_changecount protocol
+    matches!(
+        unsafe { e.st_state.get() },
+        BackendState::STATE_RUNNING | BackendState::STATE_FASTPATH
+    )
+}
+
 pub fn pgstat_get_backend_type_by_proc_number(procNumber: ProcNumber) -> BackendType {
     // SAFETY: own-backend write / cross-backend read serialized by the st_changecount protocol
     unsafe { backend_status_array()[procNumber as usize].st_backendType.get() }
@@ -720,14 +908,19 @@ pub fn pgstat_get_crashed_backend_activity(pid: i32) -> Option<String> {
             if raw.is_empty() {
                 return None;
             }
-            let safe: String = raw
-                .iter()
-                .map(|&b| if (32..127).contains(&b) { b as char } else { '?' })
-                .collect();
-            return Some(safe);
+            return Some(ascii_safe(&raw));
         }
     }
     None
+}
+
+// ascii_safe_strlcpy (ascii.c:187-194): printable ASCII and DEL kept, the
+// three whitespace controls kept, everything else replaced by '?'.
+pub fn ascii_safe(raw: &[u8]) -> String {
+    raw.iter()
+        .take_while(|&&b| b != 0)
+        .map(|&b| if (32..=127).contains(&b) || matches!(b, b'\n' | b'\r' | b'\t') { b as char } else { '?' })
+        .collect()
 }
 
 // Multibyte-aware truncation of a possibly mid-character truncated buffer.
@@ -764,18 +957,20 @@ pub struct LocalPgBackendStatus {
     pub st_ssl_bits: i32,
     pub st_ssl_version: String,
     pub st_ssl_cipher: String,
-    pub st_ssl_client_dn: String,
+    pub st_ssl_client_dn: NameBytes,
     pub st_ssl_client_serial: String,
-    pub st_ssl_issuer_dn: String,
+    pub st_ssl_issuer_dn: NameBytes,
     pub st_gss: bool,
+    pub st_gssstatus: PgBackendGSSStatus,
     pub st_state: BackendState,
     pub st_appname: String,
-    pub st_activity_raw: String,
+    pub st_activity_raw: Vec<u8>,
     pub st_progress_command: i32,
     pub st_progress_command_target: Oid,
     pub st_progress_param: [i64; PGSTAT_NUM_PROGRESS_PARAM],
     pub st_query_id: i64,
     pub st_plan_id: i64,
+    pub st_bgw_type_override: Option<&'static str>,
     pub proc_number: ProcNumber,
     pub backend_xid: TransactionId,
     pub backend_xmin: TransactionId,
@@ -822,19 +1017,23 @@ fn pgstat_read_current_status() {
                     st_ssl_bits: beentry.st_sslstatus.ssl_bits.get(),
                     st_ssl_version: name_to_string(&beentry.st_sslstatus.ssl_version.get()),
                     st_ssl_cipher: name_to_string(&beentry.st_sslstatus.ssl_cipher.get()),
-                    st_ssl_client_dn: name_to_string(&beentry.st_sslstatus.ssl_client_dn.get()),
+                    st_ssl_client_dn: NameBytes(beentry.st_sslstatus.ssl_client_dn.get()),
                     st_ssl_client_serial: name_to_string(&beentry.st_sslstatus.ssl_client_serial.get()),
-                    st_ssl_issuer_dn: name_to_string(&beentry.st_sslstatus.ssl_issuer_dn.get()),
+                    st_ssl_issuer_dn: NameBytes(beentry.st_sslstatus.ssl_issuer_dn.get()),
                     st_gss: beentry.st_gss.get(),
+                    st_gssstatus: beentry.st_gssstatus.get(),
                     st_state: beentry.st_state.get(),
                     st_appname: name_to_string(&beentry.st_appname.get()),
-                    st_activity_raw: String::from_utf8_lossy(&read_activity(beentry.slot))
-                        .into_owned(),
+                    // Raw bytes, as C (backend_status.c:911): the readers'
+                    // pgstat_clip_activity drops an incomplete trailing
+                    // character instead of showing a replacement char.
+                    st_activity_raw: read_activity(beentry.slot),
                     st_progress_command: beentry.st_progress_command.get(),
                     st_progress_command_target: beentry.st_progress_command_target.get(),
                     st_progress_param: std::array::from_fn(|i| beentry.st_progress_param[i].get()),
                     st_query_id: beentry.st_query_id.get(),
                     st_plan_id: beentry.st_plan_id.get(),
+                    st_bgw_type_override: beentry.st_bgw_type_override.get(),
                     proc_number: slot as ProcNumber,
                     backend_xid: InvalidTransactionId,
                     backend_xmin: InvalidTransactionId,

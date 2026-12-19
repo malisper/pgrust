@@ -14,15 +14,17 @@ use crate::{
     BackendTypeMask, FastShutdown, ImmediateShutdown, PMState, PgResult, PmChild, SmartShutdown,
     StartupStatusEnum, BTYPE_MASK_NONE, LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING,
 };
+use elog::PCT_M;
 
 pub fn UpdatePMState(new_state: PMState) {
     let old = with_pm(|pm| pm.pm_state);
     report_internal(
         DEBUG1,
         format!("updating PMState from {} to {}", pmstate_name(old), pmstate_name(new_state)),
-        3277,
+        3254,
         "UpdatePMState",
     );
+    instaux::note_pm_state(new_state as u8, with_pm(|pm| pm.fatal_error));
     with_pm(|pm| {
         pm.pm_state = new_state;
         // GL-GANGWEDGE-1: the shutdown-stall watchdog's progress stamp. Any
@@ -35,38 +37,30 @@ pub fn UpdatePMState(new_state: PMState) {
     });
 }
 
-fn pm_signame(signal: i32) -> &'static str {
-    match signal {
-        procsignal::signums::SIGABRT => "SIGABRT",
-        procsignal::signums::SIGCHLD => "SIGCHLD",
-        procsignal::signums::SIGHUP => "SIGHUP",
-        procsignal::signums::SIGINT => "SIGINT",
-        procsignal::signums::SIGKILL => "SIGKILL",
-        procsignal::signums::SIGQUIT => "SIGQUIT",
-        procsignal::signums::SIGTERM => "SIGTERM",
-        procsignal::signums::SIGUSR1 => "SIGUSR1",
-        procsignal::signums::SIGUSR2 => "SIGUSR2",
-        _ => "(unknown)",
-    }
-}
-
 /// signal_child for the postmaster-tracked aux singletons; per-child signal
 /// delivery to backend threads is the pmchild redesign.
 pub fn signal_child(pmchild: &PmChild, signal: i32) {
+    log_signal_child(pmchild, signal);
+    // kill(pid, signal)'s thread rendering; C ignores kill() failures here.
+    let _ = procsignal::SendThreadSignal(pmchild.pid, signal);
+}
+
+/// signal_child's DEBUG3 line alone, for the logger (postmaster.c:3435):
+/// the slotless collector thread is poked directly, not through a ProcSignal
+/// slot.
+pub(crate) fn log_signal_child(pmchild: &PmChild, signal: i32) {
     report_internal(
         DEBUG3,
         format!(
             "sending signal {}/{} to {} process with pid {}",
             signal,
-            pm_signame(signal),
+            launch_backend::pm_signame(signal),
             miscinit::GetBackendTypeDesc(pmchild.bkend_type),
             pmchild.pid
         ),
-        3455,
+        3439,
         "signal_child",
     );
-    // kill(pid, signal)'s thread rendering; C ignores kill() failures here.
-    let _ = procsignal::SendThreadSignal(pmchild.pid, signal);
 }
 
 pub fn SignalChildren(signal: i32, target_mask: BackendTypeMask) -> bool {
@@ -75,6 +69,17 @@ pub fn SignalChildren(signal: i32, target_mask: BackendTypeMask) -> bool {
 
 pub fn TerminateChildren(signal: i32) {
     SignalChildren(signal, btmask_all_except(&[BackendType::Logger]));
+    // The runtime pool's executors are no pmchildren but take LWLocks: the
+    // crash class reaches them too (D2938).
+    match signal {
+        procsignal::signums::SIGQUIT | procsignal::signums::SIGABRT => {
+            launch_backend::rtpool::signal_executors(procsignal::signums::SIGQUIT)
+        }
+        procsignal::signums::SIGKILL => {
+            launch_backend::rtpool::signal_executors(procsignal::signums::SIGKILL)
+        }
+        _ => {}
+    }
     if with_pm(|pm| pm.startup.is_some())
         && (signal == procsignal::signums::SIGQUIT || signal == procsignal::signums::SIGKILL || signal == procsignal::signums::SIGABRT)
     {
@@ -86,7 +91,8 @@ pub(crate) fn HandleFatalError(
     reason: pmsignal::QuitSignalReason,
     consider_sigabrt: bool,
 ) -> PgResult<()> {
-    debug_assert!(with_pm(|pm| !pm.fatal_error));
+    // C asserts only the immediate-shutdown case: PostmasterStateMachine's
+    // PM_STOP_BACKENDS arm calls this with fatal_error already set (D3049).
     debug_assert!(with_pm(|pm| pm.shutdown != ImmediateShutdown));
 
     launch_backend::wpool::flush_for_crash();
@@ -101,6 +107,7 @@ pub(crate) fn HandleFatalError(
     TerminateChildren(sigtosend);
 
     with_pm(|pm| pm.fatal_error = true);
+    instaux::note_pm_state(with_pm(|pm| pm.pm_state) as u8, true);
 
     match with_pm(|pm| pm.pm_state) {
         PMState::PM_INIT => debug_assert!(false),
@@ -191,10 +198,11 @@ pub fn process_pm_shutdown_request() -> PgResult<()> {
                 return Ok(());
             }
             with_pm(|pm| pm.shutdown = ImmediateShutdown);
-            report(LOG, "received immediate shutdown request".into(), 2193, "process_pm_shutdown_request");
 
-            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING)?;
-
+            // D4816: act, then log (handle_child_crash's note). The SIGQUIT broadcast goes first; this LOG line
+            // and the lock file's status (a write and an fsync of postmaster.pid) after it, as both can wait
+            // seconds on the disk under IO pressure (D4812). The stall watchdog's escalation runs this branch.
+            // Do not restore C's order.
             pmsignal::SetQuitSignalReason(pmsignal::QuitSignalReason::PMQUIT_FOR_STOP);
             // Immediate shutdown skips PM_STOP_BACKENDS: fence the
             // registry-invisible standing gang here (see the
@@ -206,6 +214,9 @@ pub fn process_pm_shutdown_request() -> PgResult<()> {
             UpdatePMState(PMState::PM_WAIT_BACKENDS);
 
             with_pm(|pm| pm.abort_start_time = now_secs());
+
+            report(LOG, "received immediate shutdown request".into(), 2193, "process_pm_shutdown_request");
+            miscinit::AddToDataDirLockFile(LOCK_FILE_LINE_PM_STATUS, PM_STATUS_STOPPING)?;
 
             PostmasterStateMachine()?;
         }
@@ -241,6 +252,7 @@ pub fn PostmasterStateMachine() -> PgResult<()> {
             BackendType::WalSummarizer,
             BackendType::Startup,
             BackendType::WalReceiver,
+            BackendType::InstanceAux,
         ] {
             target_mask = btmask_add(target_mask, t);
         }
@@ -265,8 +277,20 @@ pub fn PostmasterStateMachine() -> PgResult<()> {
             if postmaster_seams::rtgang_retire::is_installed() {
                 postmaster_seams::rtgang_retire::call();
             }
-            SignalChildren(procsignal::signums::SIGTERM, target_mask);
-            UpdatePMState(PMState::PM_WAIT_BACKENDS);
+            // upstream 12f866cd5f (D3049): a shutdown during an early crash
+            // restart (fatal_error still set: PM_STARTUP before
+            // PMSIGNAL_RECOVERY_STARTED) puts the relaunched checkpointer
+            // and io workers in target_mask, and they ignore SIGTERM, so
+            // PM_WAIT_BACKENDS waited on them forever (smart and fast alike).
+            // SIGQUIT them through HandleFatalError, which also arms
+            // abort_start_time (the SIGKILL floor) and marks the startup
+            // process signaled so its exit is not read as a startup failure.
+            if with_pm(|pm| pm.fatal_error) {
+                HandleFatalError(pmsignal::QuitSignalReason::PMQUIT_FOR_STOP, false)?;
+            } else {
+                SignalChildren(procsignal::signums::SIGTERM, target_mask);
+                UpdatePMState(PMState::PM_WAIT_BACKENDS);
+            }
         }
 
         if pmchild_seams::count_children::call(target_mask) == 0
@@ -355,6 +379,9 @@ pub fn PostmasterStateMachine() -> PgResult<()> {
             3205,
             "PostmasterStateMachine",
         );
+        if crate::supervisor::supervised() {
+            crate::supervisor::exit_for_restart();
+        }
 
         if guc_tables::vars::remove_temp_files_after_crash.read() {
             fd::RemovePgTempFiles()?;
@@ -441,10 +468,19 @@ pub(crate) fn log_fork_failure(child_type: BackendType, save_errno: i32) {
     let _ = elog::ereport(LOG)
         .with_saved_errno(save_errno)
         .errmsg(format!(
-            "could not fork \"{}\" process: %m",
+            "could not fork \"{}\" process: {PCT_M}",
             launch_backend::postmaster_child_name(child_type)
         ))
         .finish(loc(3968, "StartChildProcess"));
+}
+
+/// StartBackgroundWorker's "fork failed" report (postmaster.c:4162):
+/// `could not fork background worker process: %m`.
+pub(crate) fn log_bgworker_fork_failure(save_errno: i32) {
+    let _ = elog::ereport(LOG)
+        .with_saved_errno(save_errno)
+        .errmsg(format!("could not fork background worker process: {PCT_M}"))
+        .finish(loc(4162, "StartBackgroundWorker"));
 }
 
 pub fn StartSysLogger() {
@@ -505,7 +541,7 @@ fn StartBackgroundWorker(idx: usize) -> bool {
         None,
     );
     if pid < 0 {
-        report(LOG, "could not fork background worker process".into(), 4162, "StartBackgroundWorker");
+        log_bgworker_fork_failure(elog::errno::current_errno());
         pmchild_seams::release_postmaster_child_slot::call(child_slot);
         bgworker::set_rw_crashed_at(idx, timestamp_seams::get_current_timestamp::call());
         return false;

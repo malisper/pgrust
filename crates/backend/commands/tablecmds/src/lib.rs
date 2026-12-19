@@ -47,8 +47,7 @@ use mcx::Mcx;
 use types_core::{AttrNumber, InvalidOid, Oid, NAMEDATALEN};
 use types_error::{
     PgError, PgResult, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_INSUFFICIENT_PRIVILEGE,
-    ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
-    ERRCODE_WARNING_DEPRECATED_FEATURE, ERROR, WARNING,
+    ERRCODE_INVALID_TABLE_DEFINITION, ERRCODE_PROGRAM_LIMIT_EXCEEDED, ERROR,
 };
 
 use commands_tablespace::{TableSpaceRelationId, GLOBALTABLESPACE_OID};
@@ -196,7 +195,18 @@ fn GetColumnDefCollationPos(
     let result = if let Some(cc) = coldef.collClause {
         let cc = cc.as_collate_clause().expect("CollateClause");
         location = cc.location;
-        catalog_namespace::get_collation_oid_list(&cc.collname, false)?
+        catalog_namespace::get_collation_oid_list(&cc.collname, false).map_err(|e| {
+            let pos = parser_small1::parser_errposition_source(
+                source,
+                location,
+                mbutils::GetDatabaseEncoding(),
+            );
+            if pos > 0 {
+                Box::new(e.with_cursor_position(pos))
+            } else {
+                e
+            }
+        })?
     } else if coldef.collOid != types_core::InvalidOid {
         coldef.collOid
     } else {
@@ -419,17 +429,7 @@ pub fn DefineRelation<'mcx>(
     let inherit_oids = inheritance::lookup_inherit_oids(mcx, stmt, parent_lockmode)?;
     let parent_oid = if stmt.partbound.is_some() {
         assert_eq!(inherit_oids.len(), 1);
-        // tablecmds.c MergeAttributes: object_ownercheck(RelationRelationId,
-        // parent) applies to PARTITION OF exactly as to INHERITS.
-        let parent = inherit_oids[0];
-        if !aclchk::object_ownercheck(types_core::RELATION_RELATION_ID, parent, miscinit::GetUserId())? {
-            let relkind = lsyscache::get_rel_relkind(parent)?;
-            let relname = lsyscache::get_rel_name(mcx, parent)?
-                .map(|n| n.as_str().to_owned())
-                .unwrap_or_default();
-            aclchk::aclcheck_error(aclchk::ACLCHECK_NOT_OWNER, get_relkind_objtype(relkind as u8), &relname)?;
-        }
-        Some(parent)
+        Some(inherit_oids[0])
     } else {
         None
     };
@@ -505,8 +505,8 @@ pub fn DefineRelation<'mcx>(
     // default_table_access_method; InvalidOid for relkinds without table AM.
     // C resolves the AM AFTER MergeAttributes (tablecmds.c:1032), so a bad
     // USING name loses to MergeAttributes' errors; this provisional pass
-    // (missing_ok) only feeds the reloptions dispatch and the pgrcolumnar
-    // type gate — the erroring lookup runs at C's position, below.
+    // (missing_ok) only feeds the reloptions dispatch — the erroring lookup
+    // runs at C's position, below.
     let access_method_id = if let Some(amname) = stmt.accessMethod {
         debug_assert!(
             types_rel::RELKIND_HAS_TABLE_AM(relkind)
@@ -528,13 +528,13 @@ pub fn DefineRelation<'mcx>(
         InvalidOid
     };
     // Reloptions validation dispatches on the resolved relam, not just
-    // relkind: the pgrcolumnar AM owns its option namespace.
+    let mut pgrc_opts = None;
     match relkind {
         types_rel::RELKIND_PARTITIONED_TABLE => {
             reloptions::partitioned_table_reloptions(reloptions.as_deref(), true)?;
         }
-        types_rel::RELKIND_RELATION if reloptions::relam_is_pgrcolumnar(access_method_id) => {
-            reloptions::pgrcolumnar_reloptions(mcx, reloptions.as_deref(), true)?;
+        types_rel::RELKIND_RELATION | types_rel::RELKIND_MATVIEW if reloptions::relam_is_pgrcolumnar(access_method_id) => {
+            pgrc_opts = reloptions::pgrcolumnar_reloptions(mcx, reloptions.as_deref(), true)?;
         }
         _ => {
             reloptions::heap_reloptions(mcx, relkind, reloptions.as_deref(), true)?;
@@ -678,6 +678,19 @@ pub fn DefineRelation<'mcx>(
                     .with_sqlstate(types_error::ERRCODE_WRONG_OBJECT_TYPE),
                 ));
             }
+            // tablecmds.c:2745 MergeAttributes: object_ownercheck(RelationRelationId,
+            // parent) applies to PARTITION OF exactly as to INHERITS.
+            if !aclchk::object_ownercheck(
+                types_core::RELATION_RELATION_ID,
+                parent_oid,
+                miscinit::GetUserId(),
+            )? {
+                aclchk::aclcheck_error(
+                    aclchk::ACLCHECK_NOT_OWNER,
+                    get_relkind_objtype(parent.rd_rel.relkind as u8),
+                    parent.name(),
+                )?;
+            }
             // newattmap: parent attno (1-based) -> child attno, 0 for
             // dropped parent columns (C MergeAttributes newattmap).
             let mut newattmap: mcx::PgVec<'mcx, AttrNumber> =
@@ -796,6 +809,7 @@ pub fn DefineRelation<'mcx>(
                 }
                 let j = child_attno as usize - 1;
                 let att = desc.attr_mut(j);
+                att.attndims = 0;
                 att.attnotnull = parent_att.attnotnull;
                 att.attgenerated = parent_att.attgenerated;
                 // Partitions are an integral part of the parent and inherit
@@ -814,47 +828,14 @@ pub fn DefineRelation<'mcx>(
         },
     };
 
-    // pgrcolumnar accepts only the analytics charter's type surface; refuse at CREATE TABLE
-    // (docs/design/pgrcolumnar-impl.md §3).
-    if access_method_id != InvalidOid
-        && access_method_id != 2
-        && syscache_seams::pg_am_amname::call(access_method_id)?.as_deref() == Some("pgrcolumnar")
-    {
-        // Deprecation posture of record (ADJUDICATION-20260818.md §3, Michael
-        // 2026-08-19): the v1 endgame is MIGRATE to pgrcolumnar2; new v1 tables
-        // warn per the house deprecation style (01P01, cf. the md5-password
-        // worked example in libpq/crypt). A WARNING, not a refusal — existing
-        // v1 batteries keep running until the migration drain completes.
-        elog_seams::ereport::call(
-            PgError::new(WARNING, "creating a table with the deprecated pgrcolumnar access method")
-                .with_sqlstate(ERRCODE_WARNING_DEPRECATED_FEATURE)
-                .with_detail(
-                    "pgrcolumnar (v1) is deprecated; its endgame is migration to pgrcolumnar2.",
-                )
-                .with_hint(
-                    "Use pgrcolumnar2 for new tables; migrate existing tables with \
-                     scripts/pgrust-migrate-v1.sh (ALTER TABLE ... SET ACCESS METHOD pgrcolumnar2).",
-                ),
-        )?;
-        for i in 0..descriptor.natts as usize {
-            let att = descriptor.attr(i);
-            if att.attisdropped {
-                continue;
-            }
-            if pgrcolumnar::ColType::of_type_oid(att.atttypid).is_none() {
-                return Err(Box::new(
-                    PgError::new(
-                        ERROR,
-                        format!(
-                            "pgrcolumnar does not support the type of column \"{}\" (type oid {})",
-                            String::from_utf8_lossy(att.attname.name_str()),
-                            att.atttypid
-                        ),
-                    )
-                    .with_sqlstate(types_error::ERRCODE_FEATURE_NOT_SUPPORTED),
-                ));
-            }
-        }
+    // pgrcolumnar `sorted_by` must name live columns the writer can sort.
+    reloptions::pgrcolumnar_check_sorted_by(pgrc_opts.as_ref(), |key| {
+        sorted_by_column_verdict(&descriptor.attrs, key)
+    })?;
+
+    if access_method_id != InvalidOid && access_method_id != 2 {
+        let amname = syscache_seams::pg_am_amname::call(access_method_id)?;
+        check_table_am_column_types(amname.as_deref(), &relname, &descriptor.attrs)?;
     }
 
     // MergeAttributes' is_partition saved_columns pass (tablecmds.c:3031):
@@ -992,6 +973,8 @@ pub fn DefineRelation<'mcx>(
         mcx,
         &catalog_heap::HeapCreateParams {
             relname,
+            relid: InvalidOid,
+            reltypeid: InvalidOid,
             relnamespace: namespace_id,
             reltablespace: tablespace_id,
             ownerid: owner_id,
@@ -1016,35 +999,27 @@ pub fn DefineRelation<'mcx>(
     // C StoreConstraints runs inside heap_create_with_catalog: inherited
     // cooked CHECKs, generation expressions and cooked column defaults land
     // before pg_inherits rows.
+    let mut stored_defaults: mcx::PgVec<'mcx, (AttrNumber, types_nodes::Node<'mcx>)> =
+        mcx::PgVec::new_in(mcx);
     if let Some(m) = &merged {
-        inheritance::store_inherited_checks(mcx, relation_id, &m.checks)?;
-        if !m.gendefs.is_empty() {
-            xact::CommandCounterIncrement()?;
-            let rel = table::table_open(mcx, relation_id, types_rel::NoLock)?;
-            for &(attnum, expr) in m.gendefs.iter() {
-                pg_attrdef::StoreAttrDefault(mcx, &rel, attnum, expr, false)?;
-            }
-            table::table_close(rel, types_rel::NoLock)?;
-        }
+        stored_defaults.extend(m.gendefs.iter().copied());
     }
-    if !cooked_defaults.is_empty() {
+    stored_defaults.extend(cooked_defaults.iter().copied());
+    stored_defaults.extend(partition_gendefs.iter().copied());
+    stored_defaults.sort_by_key(|&(attnum, _)| attnum);
+    if !stored_defaults.is_empty() {
         xact::CommandCounterIncrement()?;
         let rel = table::table_open(mcx, relation_id, types_rel::NoLock)?;
-        for &(attnum, expr) in cooked_defaults.iter() {
+        for &(attnum, expr) in stored_defaults.iter() {
             pg_attrdef::StoreAttrDefault(mcx, &rel, attnum, expr, false)?;
         }
         table::table_close(rel, types_rel::NoLock)?;
+    }
+    if let Some(m) = &merged {
+        inheritance::store_inherited_checks(mcx, relation_id, &m.checks)?;
     }
     if !partition_checks.is_empty() {
         inheritance::store_inherited_checks(mcx, relation_id, &partition_checks)?;
-    }
-    if !partition_gendefs.is_empty() {
-        xact::CommandCounterIncrement()?;
-        let rel = table::table_open(mcx, relation_id, types_rel::NoLock)?;
-        for &(attnum, expr) in partition_gendefs.iter() {
-            pg_attrdef::StoreAttrDefault(mcx, &rel, attnum, expr, false)?;
-        }
-        table::table_close(rel, types_rel::NoLock)?;
     }
 
     // Cook raw column DEFAULT and GENERATED expressions BEFORE processing the
@@ -1109,12 +1084,15 @@ pub fn DefineRelation<'mcx>(
             let spec = bound
                 .as_variant::<types_nodes::rawnodes::PartitionBoundSpec>()
                 .expect("PartitionBoundSpec");
+            // partbounds.c:2900 builds its own descriptor with
+            // omit_detached=false: a pending-detach partition still overlaps.
+            let pdesc_all = partdesc::RelationGetPartitionDesc(&parent, false)?;
             partbounds::check_new_partition_bound(
                 mcx,
                 relname,
                 &key,
-                pdesc.boundinfo.as_ref(),
-                &pdesc.oids,
+                pdesc_all.boundinfo.as_ref(),
+                &pdesc_all.oids,
                 spec,
                 Some(query_string.as_bytes()),
             )?;
@@ -1291,6 +1269,42 @@ pub fn DefineRelation<'mcx>(
     Ok(relation_id)
 }
 
+// pgrcolumnar cannot store every type: refuse at CREATE TABLE, as its CTAS
+// and SET ACCESS METHOD loads do, rather than create a table it cannot open.
+fn check_table_am_column_types(
+    amname: Option<&str>,
+    relname: &str,
+    attrs: &[types_tuple::tupdesc::FormData_pg_attribute],
+) -> PgResult<()> {
+    if amname == Some("pgrcolumnar") {
+        pgrc_am::schema::check_create_supported(relname, attrs)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod table_am_column_type_tests {
+    use super::*;
+    use types_tuple::tupdesc::FormData_pg_attribute;
+
+    #[test]
+    fn pgrcolumnar_refuses_enum_shaped_column_at_create() {
+        let mut att = FormData_pg_attribute {
+            atttypid: 16395,
+            attlen: 4,
+            attnum: 1,
+            attbyval: true,
+            attalign: b'i' as i8,
+            ..Default::default()
+        };
+        att.attname.data[0] = b'l';
+        let err = check_table_am_column_types(Some("pgrcolumnar"), "col_en", &[att]).unwrap_err();
+        assert_eq!(err.sqlstate(), types_error::ERRCODE_FEATURE_NOT_SUPPORTED);
+        assert!(err.message().contains("column \"l\" of relation \"col_en\""), "{}", err.message());
+        assert!(check_table_am_column_types(Some("heap"), "col_en", &[att]).is_ok());
+    }
+}
+
 #[cfg(test)]
 mod build_desc_tests {
     use super::*;
@@ -1393,5 +1407,24 @@ mod cache_lookup_error_tests {
             "cache lookup failed for attribute 3 of relation 16384"
         );
         assert_eq!(e.sqlstate(), types_error::ERRCODE_INTERNAL_ERROR);
+    }
+}
+
+pub(crate) fn sorted_by_column_verdict(
+    atts: &[types_tuple::FormData_pg_attribute],
+    key: &types_rel::reloptions::SortedByKey,
+) -> reloptions::SortedByColumn {
+    let col = key.col.as_str();
+    if !key.path.is_empty() {
+        return match atts.iter().find(|a| !a.attisdropped && a.attname.name_str() == col.as_bytes()) {
+            None => reloptions::SortedByColumn::Missing,
+            Some(a) if a.atttypid != types_core::catalog::JSONBOID => reloptions::SortedByColumn::PathNotJsonb,
+            Some(_) => reloptions::SortedByColumn::Ok,
+        };
+    }
+    match tableam::pgrc_sorted_by_column_sortable(atts, col) {
+        None => reloptions::SortedByColumn::Missing,
+        Some(false) => reloptions::SortedByColumn::Unsortable,
+        Some(true) => reloptions::SortedByColumn::Ok,
     }
 }

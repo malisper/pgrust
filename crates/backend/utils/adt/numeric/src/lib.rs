@@ -6,6 +6,7 @@ pub mod arith;
 pub mod builtins;
 pub mod fixed;
 pub mod fixed_scale;
+mod float_cast;
 pub mod io;
 pub mod keypack;
 pub mod math;
@@ -17,6 +18,8 @@ pub mod var;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod float_cast_tests;
 
 use types_error::{
     PgError, ERRCODE_DATA_CORRUPTED, ERRCODE_DIVISION_BY_ZERO, ERRCODE_INVALID_TEXT_REPRESENTATION,
@@ -36,8 +39,8 @@ pub use fixed::{
     add_abs_fixed, add_var_fixed, mul_var_fixed, sub_abs_fixed, sub_var_fixed, FixedVar,
 };
 pub use fixed_scale::{
-    fixed_scale_elect, fixed_scale_fit, fixed_scale_unpack, FixedScaleChunk, FixedScaleRefusal,
-    FIXED_SCALE_MANT_ABS_MAX,
+    fixed_scale_elect, fixed_scale_fit, fixed_scale_to_f32, fixed_scale_to_f64, fixed_scale_unpack,
+    FixedScaleChunk, FixedScaleRefusal, FIXED_SCALE_MANT_ABS_MAX,
 };
 pub use io::{get_str_from_var, numeric_in, numeric_out_into, numeric_recv, numeric_send};
 pub use keypack::{numeric_key_pack, numeric_key_unpack, NumericKeyForm, NUMERIC_KEY_EXP_MAX};
@@ -127,7 +130,7 @@ impl<'a> Num<'a> {
         // Validate the payload length against the header size its accessors
         // will read BEFORE any accessor runs — the generic guarantee that makes
         // weight()/ndigits()/dscale()/digits()/sign() safe by construction on a
-        // forged or truncated image (planted in a pgrc2 part, backup, or
+        // forged or truncated image (planted in a pgrc part, backup, or
         // tampered data dir). Mirrors C's NUMERIC_HEADER_SIZE, which depends on
         // NUMERIC_IS_SHORT: a short-format header is 2 bytes (u16 word only),
         // a long-format header is 4 (u16 word + int16 weight). Reading the
@@ -317,9 +320,18 @@ pub fn division_by_zero_error() -> PgError {
 
 #[cold]
 #[inline(never)]
-pub fn invalid_numeric_syntax(input: &str) -> PgError {
-    PgError::error(format!(
-        "invalid input syntax for type numeric: \"{input}\""
-    ))
-    .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
+pub fn invalid_numeric_syntax(input: &[u8]) -> PgError {
+    let err = match core::str::from_utf8(input) {
+        Ok(s) => PgError::error(format!(
+            "invalid input syntax for type numeric: \"{s}\""
+        )),
+        Err(_) => {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"invalid input syntax for type numeric: \"");
+            msg.extend_from_slice(input);
+            msg.push(b'"');
+            PgError::error_raw_message(msg)
+        }
+    };
+    err.with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
 }

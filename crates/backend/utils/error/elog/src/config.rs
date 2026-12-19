@@ -197,6 +197,18 @@ pub fn set_redirection_done(value: bool) {
     REDIRECTION_DONE.store(value, std::sync::atomic::Ordering::Relaxed);
 }
 
+// The collector's own stderr (syslogger.c:219-242): the postmaster's original
+// stderr, never the pipe fd 2 now points at; -1 discards (C's /dev/null).
+static SYSLOGGER_CONSOLE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+pub fn syslogger_console_fd() -> i32 {
+    SYSLOGGER_CONSOLE_FD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_syslogger_console_fd(fd: i32) {
+    SYSLOGGER_CONSOLE_FD.store(fd, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn am_syslogger() -> bool {
     AM_SYSLOGGER.with(Cell::get)
 }
@@ -352,7 +364,18 @@ pub fn set_log_destination_string(value: Option<String>) {
 }
 
 fn scanner_isspace(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+fn truncate_identifier(mut identifier: String) -> String {
+    if identifier.len() >= NAMEDATALEN as usize {
+        let mut clip = NAMEDATALEN as usize - 1;
+        while !identifier.is_char_boundary(clip) {
+            clip -= 1;
+        }
+        identifier.truncate(clip);
+    }
+    identifier
 }
 
 fn split_identifier_string(raw: &str, separator: char) -> Result<Vec<String>, String> {
@@ -395,15 +418,9 @@ fn split_identifier_string(raw: &str, separator: char) -> Result<Vec<String>, St
             if identifier.is_empty() {
                 return Err(syntax_error().into());
             }
-            if identifier.len() >= NAMEDATALEN as usize {
-                let mut clip = NAMEDATALEN as usize - 1;
-                while !identifier.is_char_boundary(clip) {
-                    clip -= 1;
-                }
-                identifier.truncate(clip);
-            }
             identifier
         };
+        let identifier = truncate_identifier(identifier);
 
         while matches!(chars.peek(), Some((_, ch)) if scanner_isspace(*ch)) {
             chars.next();

@@ -151,6 +151,34 @@ fn lz4_decompress_roundtrip_full_and_slice() {
 }
 
 #[test]
+fn lz4_slice_decodes_every_prefix_of_long_matches_and_literals() {
+    let ctx = MemoryContext::new("t");
+    let mut input = b"abcdefgh".repeat(5000);
+    input.extend(sample(3000));
+    input.extend(std::iter::repeat(b'z').take(70000));
+    input.extend(sample(500));
+    let image = lz4_image(&input);
+    for len in [0, 1, 3, 7, 8, 9, 100, 40000, 40001, 43000, 100000, input.len() - 1] {
+        let out = toast_decompress_datum_slice(ctx.mcx(), &image, len as i32).unwrap();
+        assert_eq!(&out[VARHDRSZ..], &input[..len], "slice {len}");
+        assert_eq!(varsize_4b(&out), len + VARHDRSZ);
+    }
+}
+
+#[test]
+fn lz4_slice_of_truncated_stream_is_corrupt() {
+    let ctx = MemoryContext::new("t");
+    let input = sample(4000);
+    let mut image = lz4_image(&input);
+    let n = image.len();
+    image.truncate(n - 5);
+    let hdr = (((image.len() as u32) << 2) | 0x02).to_ne_bytes();
+    image[..VARHDRSZ].copy_from_slice(&hdr);
+    let err = toast_decompress_datum_slice(ctx.mcx(), &image, 3999).unwrap_err();
+    assert_eq!(err.message(), "compressed lz4 data is corrupt");
+}
+
+#[test]
 fn corrupt_lz4_stream_errors_with_data_corrupted() {
     let ctx = MemoryContext::new("t");
     let input = sample(4000);
@@ -364,4 +392,41 @@ fn expanded_arms_flatten() {
         assert_eq!(varsize_any(image), 10);
     }
     drop(unsafe { Box::from_raw(obj) });
+}
+
+// D4728: pageinspect's tuple_data_split(rel, '\x08000000', 0, 1, NULL, true) hands detoast a 4-byte header that declares
+// VARSIZE 2. Every 4-byte header under its own 4 bytes (plain or compressed bits) raises XX001 before any copy, on both
+// entry points; the header alone (VARSIZE 4) still copies.
+#[test]
+fn varsize_under_its_4_byte_header_is_xx001_before_any_copy() {
+    let ctx = MemoryContext::new("t");
+    for n in 0u32..VARHDRSZ as u32 {
+        for bits in [0x00u32, 0x02] {
+            let image = ((n << 2) | bits).to_ne_bytes();
+            let err = detoast_attr(ctx.mcx(), &image).unwrap_err();
+            assert_eq!(err.sqlstate(), ERRCODE_DATA_CORRUPTED, "detoast_attr VARSIZE {n} bits {bits}");
+            let err = detoast_external_attr(ctx.mcx(), &image).unwrap_err();
+            assert_eq!(err.sqlstate(), ERRCODE_DATA_CORRUPTED, "detoast_external_attr VARSIZE {n} bits {bits}");
+        }
+    }
+    let err = detoast_attr(ctx.mcx(), &[0x08, 0x00, 0x00, 0x00]).unwrap_err();
+    assert_eq!(err.message(), "invalid varlena size 2: less than its 4-byte header");
+    let empty = plain_image(b"");
+    assert_eq!(&detoast_attr(ctx.mcx(), &empty).unwrap()[..], &empty[..]);
+    assert_eq!(&detoast_external_attr(ctx.mcx(), &empty).unwrap()[..], &empty[..]);
+}
+
+// D4901 S5: an external header (first byte 0x01) whose tag is none of INDIRECT / EXPANDED_RO / EXPANDED_RW / ONDISK fell
+// through to the short-header arm, where VARSIZE_SHORT 0 - 1 underflowed (a slice panic aborts the backend, D2933). Both
+// detoast_attr and detoast_attr_slice raise XX001 for it instead.
+#[test]
+fn unknown_external_tag_is_xx001_not_a_panic() {
+    let ctx = MemoryContext::new("t");
+    for tag in [0u8, 4, 5, 17, 19, 255] {
+        let image = [0x01, tag, 0, 0, 0, 0, 0, 0, 0, 0];
+        let err = detoast_attr(ctx.mcx(), &image).unwrap_err();
+        assert_eq!(err.sqlstate(), ERRCODE_DATA_CORRUPTED, "detoast_attr tag {tag}");
+        let err = detoast_attr_slice(ctx.mcx(), &image, 0, -1).unwrap_err();
+        assert_eq!(err.sqlstate(), ERRCODE_DATA_CORRUPTED, "detoast_attr_slice tag {tag}");
+    }
 }

@@ -11,7 +11,7 @@ use ::types_error::PgResult;
 
 use crate::qsort::qsort_tuple;
 use crate::ssup::SortComparator;
-use crate::{cfi, CmpCtx, SortTuple, TuplesortData};
+use crate::{cfi, CmpCtx, SortTuple, SortVariant, TuplesortData};
 
 // Below this the scratch + histogram + copy-back fixed costs beat the
 // n log n comparison savings (crossover: docs/optimizations/radix-abbrev.md).
@@ -28,6 +28,8 @@ impl<'m> TuplesortData<'m> {
         n >= RADIX_MIN
             && self.abbrev.is_some()
             && matches!(self.sort_keys[0].comparator, SortComparator::Unsigned)
+            // C reports the first duplicate pair its qsort compares.
+            && !matches!(self.variant, SortVariant::Index { enforce_unique: true, .. })
     }
 
     /// Ok(true) = `tuples` sorted, C-byte-identical. Ok(false) = a
@@ -88,9 +90,9 @@ impl<'m> TuplesortData<'m> {
         let nulls_first = key0.ssup_nulls_first;
         let (null_base, nonnull_base) = if nulls_first { (0, nnulls) } else { (nn, 0) };
 
-        let mut buf_a: PgVec<'_, SortTuple> = ::mcx::vec_with_capacity_in(self.mcx, n)?;
+        let mut buf_a: PgVec<'_, SortTuple> = ::mcx::vec_with_capacity_huge_in(self.mcx, n)?;
         let mut buf_b: PgVec<'_, SortTuple> = if npasses >= 2 {
-            ::mcx::vec_with_capacity_in(self.mcx, nn)?
+            ::mcx::vec_with_capacity_huge_in(self.mcx, nn)?
         } else {
             PgVec::new_in(self.mcx)
         };
@@ -171,6 +173,7 @@ impl<'m> TuplesortData<'m> {
             abbrev: &self.abbrev,
             variant: &self.variant,
             unique_violation: &self.unique_violation,
+            violated: &self.unique_violated,
         };
         let ctx = &ctx;
         let cmp =

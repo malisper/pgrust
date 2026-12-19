@@ -26,7 +26,7 @@
 # build with PGRUST_WASM_PROFILE=wasm-release wasm/wasm-build.sh).
 set -u
 
-REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"  # the public workspace root (git toplevel is the monorepo)
 WEB="$REPO/wasm"
 
 command -v node >/dev/null || { echo "node not installed"; exit 2; }

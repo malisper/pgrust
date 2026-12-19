@@ -4,7 +4,6 @@ use mcx::Mcx;
 use types_core::NAMEOID;
 use types_error::PgResult;
 use types_fmgr::{varlena_result, FmgrInfo, FunctionCallInfoBaseData as Fcinfo};
-use types_tuple::NameData;
 
 use crate::control::{
     for_each_primary_control_name, parse_control_in_dir, read_extension_control_file_bytes,
@@ -17,15 +16,14 @@ fn text_datum(mcx: Mcx<'_>, s: &str) -> PgResult<Datum> {
 }
 
 fn name_datum<'mcx>(mcx: Mcx<'mcx>, s: &str) -> PgResult<Datum> {
-    let mut name = NameData::default();
-    name.namestrcpy(s);
+    let name = crate::namein_bytes(s.as_bytes());
     let stable = mcx::slice_borrow_in(mcx, &name.data)?;
     Ok(Datum::from_usize(stable.as_ptr() as usize))
 }
 
 // convert_requires_to_datum (extension.c:2681).
 fn convert_requires_to_datum(mcx: Mcx<'_>, requires: &[String]) -> PgResult<Datum> {
-    let mut datums: Vec<Datum> = Vec::with_capacity(requires.len());
+    let mut datums: Vec<Datum> = ::mcx::std_vec_with_capacity("commands", requires.len())?;
     for r in requires {
         datums.push(name_datum(mcx, r)?);
     }
@@ -161,7 +159,7 @@ pub fn fc_pg_extension_update_paths(
         // SAFETY: name argument datum — 64 NUL-padded bytes.
         let bytes = unsafe { core::slice::from_raw_parts(p, 64) };
         let len = bytes.iter().position(|&b| b == 0).unwrap_or(64);
-        bytes[..len].to_vec()
+        ::mcx::std_vec_from_slice("commands", &bytes[..len])?
     };
 
     check_valid_extension_name_bytes(&extname)?;
@@ -208,7 +206,7 @@ pub fn fc_pg_extension_config_dump(
 ) -> PgResult<Datum> {
     let tableoid = fcinfo.arg(0).as_oid();
     // SAFETY: catalog arg type text — non-null varlena (strict function).
-    let wherecond: Vec<u8> = unsafe { fcinfo.arg_varlena_packed(1)? }.data().to_vec();
+    let wherecond: Vec<u8> = ::mcx::std_vec_from_slice("extension", &unsafe { fcinfo.arg_varlena_packed(1)? }.data())?;
     // SAFETY: executor arms es_query_cxt pre-call; it outlives this frame.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
     crate::contents::extension_config_dump(mcx, tableoid, &wherecond)?;
@@ -233,12 +231,20 @@ pub fn fc_pg_get_loaded_modules(
         let library_path = module.library_path.as_str();
         let file_name =
             &library_path[pg_path::last_dir_separator(library_path).map_or(0, |i| i + 1)..];
-        let values = [
-            text_datum(mcx, module.module_name)?,
-            text_datum(mcx, guc_tables::consts::PG_COMPAT_VERSION)?,
-            text_datum(mcx, file_name)?,
-        ];
-        srf.putvalues(&values, &[false; 3])?;
+        // extension.c:2997-3004: a plain PG_MODULE_MAGIC module has neither
+        // name nor version.
+        let (values, nulls) = match module.module_name {
+            Some(name) => (
+                [
+                    text_datum(mcx, name)?,
+                    text_datum(mcx, guc_tables::consts::PG_COMPAT_VERSION)?,
+                    text_datum(mcx, file_name)?,
+                ],
+                [false; 3],
+            ),
+            None => ([Datum::null(), Datum::null(), text_datum(mcx, file_name)?], [true, true, false]),
+        };
+        srf.putvalues(&values, &nulls)?;
     }
 
     Ok(srf.finish(fcinfo))

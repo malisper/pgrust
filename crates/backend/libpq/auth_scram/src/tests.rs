@@ -48,6 +48,18 @@ fn parse_strtol_edges() {
     assert_eq!(parse_scram_secret(&neg).unwrap().iterations, -1);
     let ws = format!("SCRAM-SHA-256$ 42:c2FsdA==${stored}:{server}");
     assert_eq!(parse_scram_secret(&ws).unwrap().iterations, 42);
+    // LP64 strtol: LONG_MIN converts without ERANGE and narrows to 0; one
+    // past either end is ERANGE (auth-scram.c:643).
+    let long_min = format!("SCRAM-SHA-256$-9223372036854775808:c2FsdA==${stored}:{server}");
+    assert_eq!(parse_scram_secret(&long_min).unwrap().iterations, 0);
+    let long_max = format!("SCRAM-SHA-256$9223372036854775807:c2FsdA==${stored}:{server}");
+    assert_eq!(parse_scram_secret(&long_max).unwrap().iterations, -1);
+    let wide = format!("SCRAM-SHA-256$4294967296:c2FsdA==${stored}:{server}");
+    assert_eq!(parse_scram_secret(&wide).unwrap().iterations, 0);
+    for over in ["-9223372036854775809", "9223372036854775808", "99999999999999999999"] {
+        let bad = format!("SCRAM-SHA-256${over}:c2FsdA==${stored}:{server}");
+        assert!(parse_scram_secret(&bad).is_none(), "{over}");
+    }
 }
 
 #[test]
@@ -266,7 +278,7 @@ fn exchange_success_full_flow() {
         String::from_utf8(out.unwrap()).unwrap(),
         math.expect_server_signature(without_proof)
     );
-    assert!(port.has_scram_keys);
+    assert!(ScramMech.session_keys(&state).is_some());
     assert!(logdetail.is_none());
 }
 
@@ -284,7 +296,7 @@ fn exchange_wrong_password_fails_without_output() {
     assert_eq!(r, PG_SASL_EXCHANGE_FAILURE);
     assert!(out.is_none());
     assert!(logdetail.is_none());
-    assert!(!port.has_scram_keys);
+    assert!(ScramMech.session_keys(&state).is_none());
 }
 
 // An MD5 secret cannot do SCRAM: mock (doomed) exchange, correct password

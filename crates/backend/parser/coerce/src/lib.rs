@@ -479,7 +479,12 @@ fn coerce_unknown_const<'mcx>(
             if e.sqlstate() == ERRCODE_QUERY_CANCELED {
                 return e;
             }
+            // parser_errposition leaves the error untouched when it has no
+            // position to give (parse_node.c:111-116).
             let pos = parser_errposition(pstate, con.location, mbutils::GetDatabaseEncoding());
+            if pos <= 0 {
+                return e;
+            }
             Box::new((*e).with_cursor_position(pos))
         })?;
 
@@ -524,28 +529,28 @@ fn string_type_datum<'mcx>(
     typmod: i32,
     isnull: bool,
 ) -> PgResult<Datum> {
-    if io.typinput == InvalidOid || !io.typisdefined {
-        // Route through the lsyscache errors (shell type / no input function).
+    if io.typinput == InvalidOid {
         lsyscache::getTypeInputInfo(io.oid)?;
     }
     let typioparam = lsyscache::getTypeIOParam(io);
     let mut flinfo = FmgrInfo::unresolved();
     fmgr_core::fmgr_info_into(io.typinput, &mut flinfo)?;
+    // C's InputFunctionCall: strict typinput short-circuits a NULL to a NULL
+    // datum; a non-strict one (the pseudo-type *_in family) is invoked with a
+    // NULL cstring and raises its own error (e.g. internal_in's "cannot
+    // accept a value of type internal") — SELECT NULL::internal. A NULL
+    // result for a non-NULL string is fmgr.c:1560 "input function %u
+    // returned NULL".
+    let s = if isnull {
+        None
+    } else {
+        // SAFETY: a non-NULL unknown-literal datum is a NUL-terminated cstring.
+        Some(unsafe { core::ffi::CStr::from_ptr((value.as_usize() as *const u8).cast()) })
+    };
+    let d = fmgr_core::input_function_call(&mut flinfo, s, typioparam, typmod, mcx)?;
     if isnull {
-        // C's InputFunctionCall: strict typinput short-circuits to a NULL
-        // datum; a non-strict one (the pseudo-type *_in family) is invoked
-        // with a NULL cstring and raises its own error (e.g. internal_in's
-        // "cannot accept a value of type internal") — SELECT NULL::internal.
-        return fmgr_core::input_function_call(&mut flinfo, None, typioparam, typmod, mcx);
+        return Ok(d);
     }
-    let d = fmgr_core::function_call3_coll_in(
-        &mut flinfo,
-        InvalidOid,
-        mcx,
-        value,
-        Datum::from_oid(typioparam),
-        Datum::from_i32(typmod),
-    )?;
     own_datum(mcx, d, io.typlen, io.typbyval)
 }
 
@@ -2190,6 +2195,9 @@ pub fn coerce_to_specific_type<'mcx>(
 // Closed-set slice of nodeFuncs.c expression_returns_set over the tags this
 // parser lane can produce.
 pub fn expression_returns_set(node: Node<'_>) -> bool {
+    // nodeFuncs.c:2111 via expression_tree_walker; bool signature, so the
+    // 54001 travels as a PgError panic payload.
+    stack_depth_core::check_stack_depth_or_panic();
     match node.node_tag() {
         NodeTag::T_FuncExpr => {
             let f = node.as_func_expr().unwrap();

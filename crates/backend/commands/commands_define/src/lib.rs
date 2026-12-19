@@ -76,13 +76,17 @@ pub fn defGetString<'mcx>(mcx: Mcx<'mcx>, def: &DefElem<'mcx>) -> PgResult<&'mcx
     })
 }
 
+// floatVal (value.h) is atof: strtod's longest prefix, hex included.
+pub fn floatVal(fval: &str) -> f64 {
+    adt_float::io::strtod_c(fval.as_bytes()).map_or(0.0, |(v, _, _)| v)
+}
+
 pub fn defGetNumeric(def: &DefElem<'_>) -> PgResult<f64> {
     let err = || syntax_err(format!("{} requires a numeric value", defname(def)));
     let Some(arg) = def.arg else { return Err(err()) };
     match arg.node_tag() {
         NodeTag::T_Integer => Ok(arg.as_integer().unwrap().ival as f64),
-        // floatVal: strtod semantics; grammar-produced Floats always parse.
-        NodeTag::T_Float => arg.as_float().unwrap().fval.parse::<f64>().map_err(|_| err()),
+        NodeTag::T_Float => Ok(floatVal(arg.as_float().unwrap().fval)),
         _ => Err(err()),
     }
 }
@@ -294,6 +298,15 @@ mod tests {
     use super::*;
     use types_nodes::Node;
 
+    #[test]
+    fn float_val_is_atof() {
+        assert_eq!(floatVal("0x100000000"), 4294967296.0);
+        assert_eq!(floatVal("0x1_0000_0000"), 1.0);
+        assert_eq!(floatVal("1_000.5"), 1.0);
+        assert_eq!(floatVal("2.5e3"), 2500.0);
+        assert_eq!(floatVal("junk"), 0.0);
+    }
+
     // TypeNameToString decoration parity (appendTypeNameToBuffer,
     // parse_type.c): %TYPE suffix and "[]" appended once regardless of the
     // number of array bounds. The empty-names arm routes to format_type_be
@@ -433,5 +446,29 @@ mod tests {
         pstate.p_sourcetext = None;
         def.location = second;
         assert_eq!(errorConflictingDefElem(&def, Some(&pstate)).cursor_position, None);
+    }
+
+    #[test]
+    fn def_get_numeric_float_is_atof() {
+        let ctx = mcx::MemoryContext::new("commands_define-test");
+        let mcx = ctx.mcx();
+        let float = |v: &'static str| Node::mk(mcx, types_nodes::Float { fval: v }).unwrap();
+        for (text, want) in [
+            ("1_000.0", 1.0),
+            ("2_5.5_0", 2.0),
+            ("1_0e1", 1.0),
+            ("7.5_0", 7.5),
+            ("-1_0.5", -1.0),
+            ("99999999999_9", 99999999999.0),
+            ("1e5", 100000.0),
+            (".5", 0.5),
+        ] {
+            let def = defel_with(mcx, "cost", Some(float(text)));
+            assert_eq!(defGetNumeric(&def).unwrap(), want, "{text}");
+        }
+        let def = defel_with(mcx, "cost", None);
+        let e = defGetNumeric(&def).unwrap_err();
+        assert_eq!(e.message(), "cost requires a numeric value");
+        assert_eq!(e.sqlstate(), ERRCODE_SYNTAX_ERROR);
     }
 }

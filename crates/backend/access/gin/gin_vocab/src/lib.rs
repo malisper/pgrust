@@ -669,21 +669,29 @@ pub struct TrgmPackedGraph {
 }
 
 impl TrgmPackedGraph {
+    pub fn try_new(
+        color_trigram_groups: Vec<i32>,
+        states: Vec<(u32, u32)>,
+        arcs: Vec<TrgmPackedArc>,
+    ) -> PgResult<Self> {
+        let ncolors = color_trigram_groups.len();
+        let nstates = states.len();
+        Ok(TrgmPackedGraph {
+            color_trigram_groups,
+            states,
+            arcs,
+            color_trigrams_active: ::mcx::std_vec_from_elem("gin", false, ncolors)?,
+            states_active: ::mcx::std_vec_from_elem("gin", false, nstates)?,
+            states_queue: ::mcx::std_vec_from_elem("gin", 0, nstates)?,
+        })
+    }
+
     pub fn new(
         color_trigram_groups: Vec<i32>,
         states: Vec<(u32, u32)>,
         arcs: Vec<TrgmPackedArc>,
     ) -> Self {
-        let ncolors = color_trigram_groups.len();
-        let nstates = states.len();
-        TrgmPackedGraph {
-            color_trigram_groups,
-            states,
-            arcs,
-            color_trigrams_active: vec![false; ncolors],
-            states_active: vec![false; nstates],
-            states_queue: vec![0; nstates],
-        }
+        Self::try_new(color_trigram_groups, states, arcs).expect("TrgmPackedGraph::new")
     }
 
     /// trigramsMatchGraph: `check` is indexed by simple-trigram number in
@@ -727,7 +735,7 @@ impl TrgmPackedGraph {
 
 /// Per-key-column resolved opclass state (C GinState's per-attnum arrays:
 /// one resolved support proc per slot, plus supportCollation /
-/// canPartialMatch and the storage attribute's byval/len).
+/// canPartialMatch and the storage attribute's byval/len/typstorage).
 #[derive(Clone, Copy, Debug)]
 pub struct GinColState {
     pub compare: GinCompareFn,
@@ -740,9 +748,18 @@ pub struct GinColState {
     pub can_partial_match: bool,
     pub key_byval: bool,
     pub key_len: i16,
+    /// pg_type.typstorage of the key type (ginutil.c:125-128 TupleDescInitEntry):
+    /// the multicolumn entry tupdesc's attstorage, never the index column's.
+    pub key_storage: i8,
+    /// Per slot 1..=6: the proc oid when its pg_proc row has prosecdef/proconfig (fmgr_security_definer), else InvalidOid.
+    pub secdef: [Oid; 6],
 }
 
 impl GinColState {
+    pub fn secdef_proc(&self, procnum: u16) -> Oid {
+        self.secdef[procnum as usize - 1]
+    }
+
     /// The core array_ops shape (ginarrayproc.c: procs 2/3/4/6, no proc 1 —
     /// `compare` is the element type's default btree comparator) over a
     /// storage attribute of the given byval/len.
@@ -758,6 +775,8 @@ impl GinColState {
             can_partial_match: false,
             key_byval,
             key_len,
+            key_storage: if key_len == -1 { b'x' as i8 } else { b'p' as i8 },
+            secdef: [::types_core::InvalidOid; 6],
         }
     }
 
@@ -774,6 +793,8 @@ impl GinColState {
             can_partial_match: false,
             key_byval: false,
             key_len: -1,
+            key_storage: b'x' as i8,
+            secdef: [::types_core::InvalidOid; 6],
         }
     }
 
@@ -791,6 +812,8 @@ impl GinColState {
             can_partial_match: true,
             key_byval: false,
             key_len: -1,
+            key_storage: b'x' as i8,
+            secdef: [::types_core::InvalidOid; 6],
         }
     }
 
@@ -808,6 +831,8 @@ impl GinColState {
             can_partial_match: false,
             key_byval: false,
             key_len: -1,
+            key_storage: b'x' as i8,
+            secdef: [::types_core::InvalidOid; 6],
         }
     }
 
@@ -830,6 +855,8 @@ impl GinColState {
             can_partial_match: true,
             key_byval,
             key_len,
+            key_storage: if key_len == -1 { b'x' as i8 } else { b'p' as i8 },
+            secdef: [::types_core::InvalidOid; 6],
         }
     }
 }
@@ -888,6 +915,9 @@ pub struct GinScanEntryData<'scan> {
     pub queryOrig: Datum,
     pub queryCategory: GinNullCategory,
     pub isPartialMatch: bool,
+    /// C's extra_data != NULL for this entry: never deduplicated
+    /// (ginscan.c:77).
+    pub hasExtraData: bool,
     pub strategy: StrategyNumber,
     pub searchMode: i32,
     pub attnum: OffsetNumber,
@@ -922,6 +952,7 @@ impl<'scan> GinScanEntryData<'scan> {
             queryOrig: Datum::null(),
             queryCategory: GIN_CAT_NORM_KEY,
             isPartialMatch: false,
+            hasExtraData: false,
             strategy: 0,
             searchMode: GIN_SEARCH_MODE_DEFAULT,
             attnum: 0,
@@ -963,7 +994,7 @@ pub struct GinScanWork {
 
 impl GinScanWork {
     pub fn new() -> Self {
-        let key_ctx = mcx::PinnedContext::new(mcx::MemoryContext::new_bump("Gin scan key context"));
+        let key_ctx = mcx::PinnedContext::new(mcx::MemoryContext::new_wholesale("Gin scan key context"));
         // SAFETY: state is private and destroyed before key_ctx; with() bounds
         // every exposed allocator lifetime to a generative invocation.
         let kcx = unsafe { key_ctx.handle() };
@@ -972,7 +1003,7 @@ impl GinScanWork {
                 keys: PgVec::new_in(kcx),
                 entries: PgVec::new_in(kcx),
                 kcx,
-                temp_ctx: Box::new(mcx::MemoryContext::new_bump("Gin scan temporary context")),
+                temp_ctx: Box::new(mcx::MemoryContext::new_wholesale("Gin scan temporary context")),
             }),
             key_ctx,
         }

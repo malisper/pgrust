@@ -17,7 +17,7 @@ use types_core::{
 };
 use types_error::{
     PgError, PgResult, ERRCODE_DUPLICATE_OBJECT, ERRCODE_INVALID_COLUMN_REFERENCE,
-    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_UNDEFINED_COLUMN,
+    ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_UNDEFINED_COLUMN, ERRCODE_UNDEFINED_OBJECT,
 };
 use types_fmgr::{byref_result, FmgrBuiltin, FmgrInfo, FunctionCallInfoBaseData as Fcinfo, PGFunction};
 use types_nodes::bitmapset::Bitmapset;
@@ -151,6 +151,15 @@ fn detoast_datum<'mcx>(mcx: Mcx<'mcx>, d: Datum) -> PgResult<PgVec<'mcx, u8>> {
     detoast::detoast_attr(mcx, raw)
 }
 
+// The catcache only flattens external pointers (catcache.c:2175), so the
+// value pg_get_publication_tables copies into its result stays compressed.
+fn syscache_attr_image<'mcx>(mcx: Mcx<'mcx>, d: Datum) -> PgResult<PgVec<'mcx, u8>> {
+    let p = d.as_usize() as *const u8;
+    // SAFETY: a live varlena readable through its full VARSIZE_ANY.
+    let raw = unsafe { core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) };
+    detoast::detoast_external_attr(mcx, raw)
+}
+
 fn varlena_payload(image: &[u8]) -> &[u8] {
     if image[0] & 0x01 == 0x01 {
         &image[1..(image[0] >> 1) as usize]
@@ -180,7 +189,8 @@ fn check_publication_add_relation(targetrel: &Relation<'_>) -> PgResult<()> {
             pg_class_seams::errdetail_relkind_not_supported::call(relkind)?,
         ));
     }
-    if catalog::IsCatalogRelation(targetrel) {
+    // pgrcolumnar's companions are relkind 'r' in pg_toast; their rows publish as the parent's.
+    if catalog::IsCatalogRelation(targetrel) || catalog::IsToastNamespace(targetrel.rd_rel.relnamespace) {
         return Err(cannot_add_relation(
             targetrel.name(),
             "This operation is not supported for system tables.".into(),
@@ -228,15 +238,23 @@ fn check_publication_add_schema(mcx: Mcx<'_>, schemaid: Oid) -> PgResult<()> {
     Ok(())
 }
 
-pub fn is_publishable_class(relid: Oid, relkind: u8, relpersistence: u8) -> bool {
+fn publishable_kind(relid: Oid, relkind: u8, relpersistence: u8) -> bool {
     (relkind == RELKIND_RELATION || relkind == RELKIND_PARTITIONED_TABLE)
         && !catalog::IsCatalogRelationOid(relid)
         && relpersistence == RELPERSISTENCE_PERMANENT
         && relid >= FirstNormalObjectId
 }
 
+// pgrcolumnar's companions are relkind 'r' in pg_toast; their rows publish as the parent's.
+pub fn is_publishable_class(relid: Oid, relkind: u8, relpersistence: u8) -> bool {
+    publishable_kind(relid, relkind, relpersistence)
+        && lsyscache::get_rel_namespace(relid).map_or(true, |n| n != types_core::PG_TOAST_NAMESPACE)
+}
+
+/// pgoutput asks per change: the open relation's namespace, no syscache lookup.
 pub fn is_publishable_relation(rel: &Relation<'_>) -> bool {
-    is_publishable_class(rel.rd_id, rel.rd_rel.relkind as u8, rel.rd_rel.relpersistence)
+    publishable_kind(rel.rd_id, rel.rd_rel.relkind as u8, rel.rd_rel.relpersistence)
+        && rel.rd_rel.relnamespace != types_core::PG_TOAST_NAMESPACE
 }
 
 pub fn is_schema_publication<'mcx>(mcx: Mcx<'mcx>, pubid: Oid) -> PgResult<bool> {
@@ -675,11 +693,11 @@ pub fn GetPublicationRelations<'mcx>(
         relids.push(d.as_oid());
     }
     genam::systable_endscan(mcx, scan)?;
-    pubrelsrel.close(AccessShareLock)?;
 
     for &relid in relids.iter() {
         GetPubPartitionOptionRelations(mcx, &mut result, pub_partopt, relid)?;
     }
+    pubrelsrel.close(AccessShareLock)?;
     result.sort_unstable();
     result.dedup();
     Ok(result)
@@ -973,8 +991,14 @@ fn collect_publication_tables(fcinfo: &Fcinfo) -> PgResult<PubTablesRows> {
     let mut viaroot = false;
     for &elem in elems.iter() {
         let name_img = detoast_datum(mcx, elem)?;
-        let pubname =
-            core::str::from_utf8(varlena_payload(&name_img)).expect("publication name is UTF-8");
+        let Ok(pubname) = core::str::from_utf8(varlena_payload(&name_img)) else {
+            let mut m = ::mcx::std_vec_from_slice("pg_publication", b"publication \"")?;
+            m.extend_from_slice(varlena_payload(&name_img));
+            m.extend_from_slice(b"\" does not exist");
+            return Err(Box::new(
+                PgError::error_raw_message(m).with_sqlstate(ERRCODE_UNDEFINED_OBJECT),
+            ));
+        };
         let pub_elem =
             GetPublicationByName(mcx, pubname, false)?.expect("missing_ok=false yields an error");
 
@@ -1059,12 +1083,12 @@ fn publication_table_row<'mcx>(
                 let (d, isnull) =
                     SysCacheGetAttr(PUBLICATIONRELMAP, &pubtuple, Anum_pg_publication_rel_prattrs)?;
                 if !isnull {
-                    attrs_img = Some(detoast_datum(mcx, d)?);
+                    attrs_img = Some(syscache_attr_image(mcx, d)?);
                 }
                 let (d, isnull) =
                     SysCacheGetAttr(PUBLICATIONRELMAP, &pubtuple, Anum_pg_publication_rel_prqual)?;
                 if !isnull {
-                    qual_img = Some(detoast_datum(mcx, d)?);
+                    qual_img = Some(syscache_attr_image(mcx, d)?);
                 }
                 ReleaseSysCache(pubtuple);
             }
@@ -1107,7 +1131,7 @@ fn publication_table_row<'mcx>(
             None => nulls[3] = true,
         }
         let tuple = heaptuple::heap_form_tuple(mcx, &desc, &values, &nulls)?;
-        Ok(Some(tuple.image().to_vec()))
+        Ok(Some(::mcx::std_vec_from_slice("catalog", &tuple.image())?))
     }
 }
 

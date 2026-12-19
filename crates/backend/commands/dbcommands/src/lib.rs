@@ -6,7 +6,7 @@
 use cache_syscache::cacheinfo::DATABASEOID;
 use cache_syscache::{ReleaseSysCache, SearchSysCache1, SysCacheGetAttrNotNull, SysCacheKey};
 use datum::Datum;
-use elog::ereport;
+use elog::{ereport, PCT_M};
 use mcx::Mcx;
 use pg_database_seams::PgDatabaseForm;
 use types_core::catalog::DATABASE_RELATION_ID;
@@ -33,6 +33,21 @@ pub use createdb::{
     createdb_skip_checkpoints, forget_walog_database, log_file_copy_record, DeferredFileCopy,
     FileCopyDir,
 };
+pub fn table_dir_names(dbpath: &str) -> types_error::PgResult<Vec<(String, u64)>> {
+    let dirs = pgrc_am::dircopy::table_dirs(dbpath)?;
+    let mut names = ::mcx::std_vec_with_capacity("dbcommands", dirs.len())?;
+    for (rel, name) in dirs {
+        names.push((name, rel as u64));
+    }
+    Ok(names)
+}
+pub fn parse_table_dir_name(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("pgrc_")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
 pub use walcopy::count_swept_relations;
 pub(crate) use dropdb::name_key;
 pub use dropdb::{dropdb, dropdb_skip_checkpoint};
@@ -204,6 +219,10 @@ pub fn errdetail_busy_db(notherbackends: i32, npreparedxacts: i32) -> String {
     }
 }
 
+pub fn copy_columnar_table_dirs(src_db: &str, dst_db: &str, spc: Oid, db: Oid) -> PgResult<()> {
+    pgrc_am::dircopy::copy_table_dirs(src_db, dst_db, spc, db)
+}
+
 /// remove_dbtablespaces (dbcommands.c): rmtree every per-tablespace dir of the
 /// database and log one XLOG_DBASE_DROP record naming them all.
 pub fn remove_dbtablespaces(mcx: Mcx<'_>, db_id: Oid) -> PgResult<()> {
@@ -228,6 +247,7 @@ pub fn remove_dbtablespaces(mcx: Mcx<'_>, db_id: Oid) -> PgResult<()> {
             Ok(md) if md.is_dir() => {}
             _ => continue,
         }
+        pgrc_am::catalog::remove_under(dstpath.as_str());
         if !fd::rmtree(dstpath.as_str(), true)? {
             ereport(WARNING)
                 .errmsg(format!(
@@ -236,6 +256,7 @@ pub fn remove_dbtablespaces(mcx: Mcx<'_>, db_id: Oid) -> PgResult<()> {
                 ))
                 .finish(loc("remove_dbtablespaces"))?;
         }
+        pgrc_am::catalog::remove_under(dstpath.as_str());
         tablespace_ids.push(dsttablespace);
     }
     genam::systable_endscan(mcx, scan)?;
@@ -245,7 +266,7 @@ pub fn remove_dbtablespaces(mcx: Mcx<'_>, db_id: Oid) -> PgResult<()> {
         return Ok(());
     }
 
-    let mut xlrec = Vec::with_capacity(8 + 4 * tablespace_ids.len());
+    let mut xlrec = ::mcx::std_vec_with_capacity("commands", 8 + 4 * tablespace_ids.len())?;
     xlrec.extend_from_slice(&db_id.to_ne_bytes());
     xlrec.extend_from_slice(&(tablespace_ids.len() as i32).to_ne_bytes());
     for ts in &tablespace_ids {
@@ -321,17 +342,15 @@ fn recovery_create_dbdir(path: &str, only_tblspc: bool) -> PgResult<()> {
             .into_error()
             .into());
     }
-    if reached_consistency {
-        ereport(WARNING)
-            .errmsg(format!("creating missing directory: {path}"))
-            .finish(loc("recovery_create_dbdir"))?;
-    }
+    ereport(if reached_consistency { WARNING } else { types_error::DEBUG1 })
+        .errmsg(format!("creating missing directory: {path}"))
+        .finish(loc("recovery_create_dbdir"))?;
     // dbcommands.c:3300: a failed mkdir here halts recovery (PANIC) rather
     // than surfacing as a catchable ERROR over a half-built directory tree.
     fd::pg_mkdir_p(path).map_err(|e| {
         ereport(PANIC)
             .with_saved_errno(e.saved_errno().unwrap_or(0))
-            .errmsg(format!("could not create missing directory \"{path}\": %m"))
+            .errmsg(format!("could not create missing directory \"{path}\": {PCT_M}"))
             .into_error()
             .into()
     })
@@ -424,6 +443,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
                     ))
                     .finish(loc("dbase_redo"))?;
             }
+            pgrc_am::catalog::remove_under(dst_path.as_str());
         }
 
         let parent = get_parent_directory(dst_path.as_str());
@@ -433,7 +453,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
                 return Err(ereport(types_error::FATAL)
                     .with_saved_errno(e.raw_os_error().unwrap_or(0))
                     .errmsg(format!(
-                        "could not stat directory \"{}\": %m",
+                        "could not stat directory \"{}\": {PCT_M}",
                         dst_path.as_str()
                     ))
                     .into_error()
@@ -455,6 +475,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
         procsignal::WaitForProcSignalBarrier(gen)?;
 
         fd::copydir(src_path.as_str(), dst_path.as_str(), false)?;
+        pgrc_am::dircopy::copy_table_dirs(src_path.as_str(), dst_path.as_str(), tablespace_id, db_id)?;
     } else if info == XLOG_DBASE_CREATE_WAL_LOG {
         // xl_dbase_create_wal_log_rec: db_id, tablespace_id (2 x u32).
         require_dbase_len(data, 8, "XLOG_DBASE_CREATE_WAL_LOG")?;
@@ -483,6 +504,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
         }
         bufmgr::DropDatabaseBuffers(db_id)?;
         smgr::ForgetDatabaseSyncRequests(db_id)?;
+        l2cache::forget_database(db_id);
         xlogutils::XLogDropDatabase(db_id)?;
 
         let gen = procsignal::EmitProcSignalBarrier(
@@ -493,6 +515,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
         for i in 0..ntablespaces as usize {
             let tsid = u32_at(8 + 4 * i);
             let dst_path = relpath::GetDatabasePath(mcx, db_id, tsid)?;
+            pgrc_am::catalog::remove_under(dst_path.as_str());
             if !fd::rmtree(dst_path.as_str(), true)? {
                 ereport(WARNING)
                     .errmsg(format!(
@@ -501,6 +524,7 @@ pub fn dbase_redo(record: &mut XLogReaderState) -> PgResult<()> {
                     ))
                     .finish(loc("dbase_redo"))?;
             }
+            pgrc_am::catalog::remove_under(dst_path.as_str());
         }
 
         if xlogutils::InHotStandby() {
@@ -533,8 +557,9 @@ mod tests {
         init_seams();
         assert!(dbcommands_seams::get_database_name::is_installed());
         assert!(dbcommands_seams::dbase_redo::is_installed());
-        // Unbooted catcache: loud stop, never a fabricated name.
-        assert!(std::panic::catch_unwind(|| dbcommands_seams::get_database_name::call(1)).is_err());
+        // Unbooted catcache: a loud stop (the catcache's named "not registered" ERROR), never a fabricated name.
+        let r = std::panic::catch_unwind(|| dbcommands_seams::get_database_name::call(1));
+        assert!(matches!(r, Ok(Err(_))), "an unregistered catcache is an ERROR, not a name or a panic");
     }
 
     // Untrusted WAL: a truncated RM_DBASE record must surface as a catchable
@@ -574,6 +599,39 @@ mod tests {
             "{}",
             err.message()
         );
+    }
+
+    /// dbcommands.c:3297: before consistency the missing directory is
+    /// announced at DEBUG1 (WARNING only once consistency is reached).
+    #[test]
+    fn recovery_create_dbdir_announces_at_debug1_before_consistency() {
+        static EMITTED: std::sync::Mutex<Vec<(types_error::ErrorLevel, String)>> =
+            std::sync::Mutex::new(Vec::new());
+        fn capture(err: &types_error::PgError, _output_to_server: &mut bool) {
+            EMITTED.lock().unwrap().push((err.level(), err.message().to_string()));
+        }
+        if !xlogrecovery_seams::reached_consistency::is_installed() {
+            xlogrecovery_seams::reached_consistency::set(|| false);
+        }
+        let dir = std::env::temp_dir().join(format!("pgrust_b230_dbdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("16384").to_string_lossy().into_owned();
+        let prev_min = elog::config::log_min_messages();
+        elog::config::set_log_min_messages(types_error::DEBUG1);
+        let prev = elog::set_emit_log_hook(Some(capture));
+        let r = recovery_create_dbdir(&path, false);
+        elog::set_emit_log_hook(prev);
+        elog::config::set_log_min_messages(prev_min);
+        r.expect("mkdir under a temp dir succeeds");
+        let emitted = EMITTED.lock().unwrap();
+        let msg = format!("creating missing directory: {path}");
+        let row = emitted
+            .iter()
+            .find(|(_, m)| *m == msg)
+            .unwrap_or_else(|| panic!("{msg:?} not emitted; got {emitted:?}"));
+        assert_eq!(row.0, types_error::DEBUG1);
+        drop(emitted);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

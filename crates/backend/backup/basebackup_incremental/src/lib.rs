@@ -46,7 +46,7 @@
 use std::collections::HashMap;
 
 use blkreftable::{BlockRefTable, BlockRefTableReader};
-use elog::ereport;
+use elog::{ereport, PCT_M};
 use manifest::checksum::PgChecksumType;
 use mcx::{oom_named, Mcx, MemoryContext, PgVec, MAX_ALLOC_SIZE};
 use parse_manifest::{JsonManifestParseContext, JsonManifestParseIncrementalState};
@@ -307,6 +307,16 @@ impl IncrementalBackupInfo {
     ) -> PgResult<BlockRefTable<'mcx>> {
         // C: Assert(ib->buf.data == NULL) — manifest must be finalized.
         assert!(self.finalized, "PrepareForIncrementalBackup before FinalizeIncrementalManifest");
+
+        // basebackup_incremental.c:288: the empty-manifest check precedes
+        // readTimeLineHistory.
+        if self.manifest_wal_ranges.is_empty() {
+            ereport(ERROR)
+                .errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE)
+                .errmsg("manifest contains no required WAL ranges")
+                .finish(loc("PrepareForIncrementalBackup"))?;
+            unreachable!();
+        }
 
         // Match the manifest's WAL ranges against this server's timeline
         // history (C's readTimeLineHistory of the backup-start TLI).
@@ -602,7 +612,7 @@ fn merge_required_summaries<'mcx>(
             ereport(ERROR)
                 .with_saved_errno(fd::get_errno())
                 .errcode_for_file_access()
-                .errmsg(format!("could not open file \"{path}\": %m"))
+                .errmsg(format!("could not open file \"{path}\": {PCT_M}"))
                 .finish(loc("PrepareForIncrementalBackup"))?;
             unreachable!();
         }
@@ -620,7 +630,7 @@ fn merge_required_summaries<'mcx>(
                 return ereport(ERROR)
                     .with_saved_errno(fd::get_errno())
                     .errcode_for_file_access()
-                    .errmsg(format!("could not read file \"{}\": %m", fd::FilePathName(file)))
+                    .errmsg(format!("could not read file \"{}\": {PCT_M}", fd::FilePathName(file)))
                     .finish(loc("ReadWalSummary"))
                     .map(|()| 0);
             }

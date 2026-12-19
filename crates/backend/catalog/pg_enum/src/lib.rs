@@ -43,21 +43,31 @@ struct Uncommitted<'mcx> {
 
 mcx::bind!(UncommittedTy => Uncommitted<'mcx>);
 
+struct UncommittedSlot {
+    cleanup_registered: bool,
+    owner: Option<core::mem::ManuallyDrop<mcx::McxOwned<UncommittedTy>>>,
+}
+
 thread_local! {
-    static UNCOMMITTED: RefCell<Option<core::mem::ManuallyDrop<mcx::McxOwned<UncommittedTy>>>> = const {
-        RefCell::new(None)
+    static UNCOMMITTED: RefCell<UncommittedSlot> = const {
+        RefCell::new(UncommittedSlot { cleanup_registered: false, owner: None })
     };
 }
 
 fn clear_uncommitted() {
-    let old = UNCOMMITTED.with(|cell| cell.borrow_mut().take());
+    // D4682: re-armed for a reused thread's next session (the registration is spent).
+    let old = UNCOMMITTED.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        slot.cleanup_registered = false;
+        slot.owner.take()
+    });
     if let Some(owner) = old {
         drop(core::mem::ManuallyDrop::into_inner(owner));
     }
 }
 
 fn read_uncommitted<R>(f: impl for<'mcx> FnOnce(Option<&Uncommitted<'mcx>>) -> R) -> R {
-    UNCOMMITTED.with(|cell| match cell.borrow().as_ref() {
+    UNCOMMITTED.with(|cell| match cell.borrow().owner.as_ref() {
         Some(owner) => owner.with(|state| f(Some(state))),
         None => f(None),
     })
@@ -66,14 +76,17 @@ fn read_uncommitted<R>(f: impl for<'mcx> FnOnce(Option<&Uncommitted<'mcx>>) -> R
 fn with_uncommitted<R>(f: impl for<'mcx> FnOnce(&mut Uncommitted<'mcx>) -> R) -> PgResult<R> {
     UNCOMMITTED.with(|cell| {
         let mut slot = cell.borrow_mut();
-        if slot.is_none() {
+        if slot.owner.is_none() {
             let owner = mcx::McxOwned::try_new(mcx::MemoryContext::new("UncommittedEnums"), |mcx| {
                 Ok(Uncommitted { mcx, types: None, values: None })
             })?;
-            *slot = Some(core::mem::ManuallyDrop::new(owner));
-            mcx::register_session_cleanup(Box::new(clear_uncommitted));
+            slot.owner = Some(core::mem::ManuallyDrop::new(owner));
+            if !slot.cleanup_registered {
+                mcx::register_session_cleanup(Box::new(clear_uncommitted));
+                slot.cleanup_registered = true;
+            }
         }
-        Ok(slot.as_mut().unwrap().with_mut(f))
+        Ok(slot.owner.as_mut().unwrap().with_mut(f))
     })
 }
 
@@ -92,12 +105,10 @@ fn EnumTypeUncommitted(typ_id: Oid) -> bool {
     read_uncommitted(|u| u.is_some_and(|u| u.types.as_ref().is_some_and(|v| v.contains(&typ_id))))
 }
 
+// pg_enum.c:726: the lists live in TopTransactionContext, so nothing of
+// them survives the transaction.
 pub fn AtEOXact_Enum() {
-    UNCOMMITTED.with(|cell| {
-        if let Some(owner) = cell.borrow_mut().as_mut() {
-            owner.with_mut(|u| { u.types = None; u.values = None; });
-        }
-    });
+    clear_uncommitted();
 }
 
 pub fn SerializeUncommittedEnums() -> (Vec<Oid>, Vec<Oid>) {
@@ -150,22 +161,21 @@ fn invalid_label(lab: &str) -> Box<PgError> {
     )
 }
 
-fn form_and_insert<'mcx>(
+fn form_enum_tuple<'mcx>(
     mcx: Mcx<'mcx>,
     pg_enum: &Relation<'mcx>,
     oid: Oid,
     enumtypid: Oid,
     sortorder: f32,
     label: &NameData,
-) -> PgResult<()> {
+) -> PgResult<heaptuple::HeapTuple<'mcx>> {
     let mut values = [Datum::null(); Natts_pg_enum];
     let nulls = [false; Natts_pg_enum];
     values[0] = Datum::from_oid(oid);
     values[1] = Datum::from_oid(enumtypid);
     values[2] = Datum::from_f32(sortorder);
     values[3] = Datum::from_usize(label.data.as_ptr() as usize);
-    let mut tup = heaptuple::heap_form_tuple(mcx, pg_enum.descr(), &values, &nulls)?;
-    catalog_indexing::CatalogTupleInsert(mcx, pg_enum, &mut tup)
+    heaptuple::heap_form_tuple(mcx, pg_enum.descr(), &values, &nulls)
 }
 
 pub fn EnumValuesCreate<'mcx>(mcx: Mcx<'mcx>, enumTypeOid: Oid, vals: &[&str]) -> PgResult<()> {
@@ -196,28 +206,30 @@ pub fn EnumValuesCreate<'mcx>(mcx: Mcx<'mcx>, enumTypeOid: Oid, vals: &[&str]) -
     }
     oids.sort_unstable();
 
-    // C divergence: C batches through CatalogTuplesMultiInsertWithInfo;
-    // per-row CatalogTupleInsert yields identical rows (only the WAL record
-    // shape differs). The batch grain is kept (pg_enum.c:156-198): every
-    // label of a batch is validated before any of it reaches the catalog.
+    // pg_enum.c:156-198: every label of a batch is validated before the
+    // batch goes through one multi-insert.
     let nslots = num_elems.min(catalog_indexing::MAX_CATALOG_MULTI_INSERT_BYTES / FORMDATA_PG_ENUM_SIZE);
-    let mut batch: Vec<(Oid, f32, NameData)> = Vec::with_capacity(nslots);
+    let mut indstate = catalog_indexing::CatalogOpenIndexes(mcx, &pg_enum)?;
+    let mut batch = ::mcx::std_vec_with_capacity("catalog", nslots)?;
     for (elemno, lab) in vals.iter().enumerate() {
         if lab.len() > NAMEDATALEN as usize - 1 {
             return Err(invalid_label(lab));
         }
         let mut label = NameData::default();
         label.namestrcpy(lab);
-        batch.push((oids[elemno], (elemno + 1) as f32, label));
+        let order = (elemno + 1) as f32;
+        batch.push(form_enum_tuple(mcx, &pg_enum, oids[elemno], enumTypeOid, order, &label)?);
         if batch.len() == nslots {
-            for (oid, order, label) in batch.drain(..) {
-                form_and_insert(mcx, &pg_enum, oid, enumTypeOid, order, &label)?;
-            }
+            catalog_indexing::CatalogTuplesMultiInsertWithInfo(
+                mcx,
+                &pg_enum,
+                core::mem::take(&mut batch),
+                &mut indstate,
+            )?;
         }
     }
-    for (oid, order, label) in batch.drain(..) {
-        form_and_insert(mcx, &pg_enum, oid, enumTypeOid, order, &label)?;
-    }
+    catalog_indexing::CatalogTuplesMultiInsertWithInfo(mcx, &pg_enum, batch, &mut indstate)?;
+    catalog_indexing::CatalogCloseIndexes(indstate)?;
 
     pg_enum.close(RowExclusiveLock)
 }
@@ -400,7 +412,8 @@ pub fn AddEnumLabel<'mcx>(
 
     let mut label = NameData::default();
     label.namestrcpy(newVal);
-    form_and_insert(mcx, &pg_enum, newOid, enumTypeOid, newelemorder, &label)?;
+    let mut tup = form_enum_tuple(mcx, &pg_enum, newOid, enumTypeOid, newelemorder, &label)?;
+    catalog_indexing::CatalogTupleInsert(mcx, &pg_enum, &mut tup)?;
 
     pg_enum.close(RowExclusiveLock)?;
 
@@ -746,7 +759,7 @@ mod tests {
         assert_eq!(SerializeUncommittedEnums(), (vec![], vec![]));
         RestoreUncommittedEnums(&[], &[]).unwrap();
         AtEOXact_Enum();
-        UNCOMMITTED.with(|cell| assert!(cell.borrow().is_none()));
+        UNCOMMITTED.with(|cell| assert!(cell.borrow().owner.is_none()));
     }
 
     #[test]
@@ -781,7 +794,7 @@ mod tests {
             assert_eq!(value[16383], 7);
         }).unwrap();
         clear_uncommitted();
-        UNCOMMITTED.with(|cell| assert!(cell.borrow().is_none()));
+        UNCOMMITTED.with(|cell| assert!(cell.borrow().owner.is_none()));
     }
 
     #[test]

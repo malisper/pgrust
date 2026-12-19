@@ -76,7 +76,7 @@ fn pg_largeobject_aclmask_snapshot<'mcx>(
         Some(image) => {
             let payload = &image[VARHDRSZ..];
             let n = adt_acl::varlena::check_acl_payload(payload)?;
-            let mut items: Vec<AclItem> = Vec::with_capacity(n);
+            let mut items: Vec<AclItem> = ::mcx::std_vec_with_capacity("catalog", n)?;
             for i in 0..n {
                 items.push(adt_acl::varlena::read_acl_item(payload, i));
             }
@@ -114,10 +114,14 @@ pub fn object_ownercheck_lo<'mcx>(mcx: Mcx<'mcx>, objectid: Oid, roleid: Oid) ->
         return Ok(true);
     }
     let Some((ownerId, _)) = pg_largeobject::largeobject_owner_acl(mcx, objectid, None)? else {
-        return Err(Box::new(PgError::new(
-            ERROR,
-            format!("could not find tuple for large object {objectid}"),
-        )));
+        return Err(lo_metadata_missing(objectid));
     };
     has_privs_of_role(roleid, ownerId)
+}
+
+pub(crate) fn lo_metadata_missing(objectid: Oid) -> Box<PgError> {
+    Box::new(PgError::new(
+        ERROR,
+        format!("could not find tuple for large object metadata {objectid}"),
+    ))
 }

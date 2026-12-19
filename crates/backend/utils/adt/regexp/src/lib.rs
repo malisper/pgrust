@@ -28,18 +28,35 @@ struct CachedRe {
     cre_pat: PgVec<'static, u8>,
     cre_flags: i32,
     cre_collation: Oid,
+    // D3532: the encoding and the default locale's classes the entry was compiled under (`regex_env`)
+    cre_env: RegexEnv,
     re: RegexCompiled,
     cre_context: mcx::PinnedContext,
 }
 
+/// D3532: what a compiled regex depends on beyond its pattern, flags and collation OID: the database encoding (the
+/// pattern's characters) and, under the database default collation, the default locale's character classes. A pool
+/// worker's thread-local cache outlives its claims and serves the statements of every database (each claim arms its
+/// leader's encoding and default locale), where one OID (the default's) names another locale in each database: an entry
+/// a claim of an ICU database compiled for `[[:lower:]]` matched non-ASCII letters in a C-locale database's claim.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RegexEnv {
+    encoding: i32,
+    default: Option<(u8, bool, bool, usize)>,
+}
+
+fn regex_env(collation: Oid) -> RegexEnv {
+    RegexEnv { encoding: mbutils::GetDatabaseEncoding(), default: regex_core::regex_locale::default_ctype(collation) }
+}
+
 impl CachedRe {
-    fn new(parent: Mcx<'_>, pattern: &[u8], cflags: i32, collation: Oid, re: RegexCompiled) -> PgResult<Self> {
+    fn new(parent: Mcx<'_>, pattern: &[u8], cflags: i32, collation: Oid, env: RegexEnv, re: RegexCompiled) -> PgResult<Self> {
         let cre_context = mcx::PinnedContext::new(parent.context().new_child("RegexpMemoryContext"));
         // SAFETY: cre_pat is the only borrower and is declared before (drops
         // before) cre_context.
         let cre_pat = slice_in(unsafe { cre_context.handle() }, pattern)?;
         cre_context.set_ident(Some(&String::from_utf8_lossy(pattern)));
-        Ok(CachedRe { cre_pat, cre_flags: cflags, cre_collation: collation, re, cre_context })
+        Ok(CachedRe { cre_pat, cre_flags: cflags, cre_collation: collation, cre_env: env, re, cre_context })
     }
 }
 
@@ -96,11 +113,13 @@ pub fn RE_compile_and_cache(
     cflags: i32,
     collation: Oid,
 ) -> PgResult<RegexCompiled> {
+    let env = regex_env(collation);
     let hit = with_cache(|cache| {
         let Some(i) = cache.entries.iter().position(|e| {
             e.cre_pat.len() == pattern.len()
                 && e.cre_flags == cflags
                 && e.cre_collation == collation
+                && e.cre_env == env
                 && e.cre_pat.as_slice() == pattern
         }) else { return Ok(None) };
         if i > 0 {
@@ -121,7 +140,7 @@ pub fn RE_compile_and_cache(
     drop(wide_pattern);
 
     let inserted: PgResult<()> = with_cache(|cache| {
-        let entry = CachedRe::new(cache.mcx, pattern, cflags, collation, compiled.clone())?;
+        let entry = CachedRe::new(cache.mcx, pattern, cflags, collation, env, compiled.clone())?;
         cache
             .entries
             .try_reserve(1)
@@ -175,10 +194,14 @@ pub fn RE_compile_and_execute(
 ) -> PgResult<bool> {
     if pmatch.len() < 2 {
         cflags |= REG_NOSUB;
+    }
+    if pmatch.len() < 2 && regex_core::regex_compile::check_cflags(cflags).is_ok() {
         regex_core::regex_locale::pg_set_regex_collation(mcx, collation)?;
         // regex_engine dispatch: boolean matches (~, ~*, regexp_like) on
         // RE2-compatible patterns skip the wchar conversion entirely.
         if let Some(re) = regexp_alt::dispatch(pattern, cflags, dat)? {
+            // regexp.c:332: RE_execute's (dat_len + 1) * sizeof(pg_wchar) palloc.
+            ::mcx::check_alloc_size((dat.len() + 1) * core::mem::size_of::<PgWChar>())?;
             return Ok(re.is_match(dat, 0));
         }
     }
@@ -267,11 +290,18 @@ pub fn parse_re_flags(opts: Option<&[u8]>) -> PgResult<PgReFlags> {
 fn invalid_re_option(opt: &[u8]) -> PgError {
     let mblen =
         (mbutils::pg_mblen_range(opt).unwrap_or(opt.len() as i32) as usize).min(opt.len());
-    PgError::error(format!(
-        "invalid regular expression option: \"{}\"",
-        String::from_utf8_lossy(&opt[..mblen])
-    ))
-    .with_sqlstate(ERRCODE_INVALID_PARAMETER_VALUE)
+    // regexp.c:445 "%.*s": the option's bytes verbatim (SQL_ASCII high bytes).
+    let err = match core::str::from_utf8(&opt[..mblen]) {
+        Ok(s) => PgError::error(format!("invalid regular expression option: \"{s}\"")),
+        Err(_) => {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"invalid regular expression option: \"");
+            msg.extend_from_slice(&opt[..mblen]);
+            msg.push(b'"');
+            PgError::error_raw_message(msg)
+        }
+    };
+    err.with_sqlstate(ERRCODE_INVALID_PARAMETER_VALUE)
 }
 
 #[cold]
@@ -306,6 +336,7 @@ pub fn textregexsubstr<'mcx>(
     if let Some(re) = regexp_alt::dispatch(p, REG_ADVANCED, s)?
         .filter(|re| re.capture_safe() || re.ngroups() == 0)
     {
+        ::mcx::check_alloc_size((s.len() + 1) * core::mem::size_of::<PgWChar>())?;
         let mut groups = [(-1i64, -1i64); 2];
         let want = if re.ngroups() > 0 { 2 } else { 1 };
         if !re.exec(s, 0, &mut groups[..want]) {
@@ -475,6 +506,7 @@ pub fn similar_escape_internal<'mcx>(
 
     // C: palloc(VARHDRSZ + 23 + 3 * plen); every write stays within this
     // reservation.
+    ::mcx::check_alloc_size(4 + 23 + 3 * plen)?;
     let mut r: PgVec<'mcx, u8> = vec_with_capacity_in(mcx, 23 + 3 * plen)?;
 
     vec_append_bytes(&mut r, b"^(?:")?;

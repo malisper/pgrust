@@ -9,6 +9,8 @@ name = "pgcrypto"
 path = "src/lib.rs"
 
 [dependencies]
+guc_tables = { path = "../../backend/utils/misc/guc_tables" }
+types_guc = { path = "../../_support/types/types_guc" }
 pg_string = { path = "../../common/string" }
 datum = { path = "../../_support/types/datum" }
 mcx = { path = "../../_support/mcx" }
@@ -26,6 +28,8 @@ dfmgr = { path = "../../backend/utils/fmgr/dfmgr" }
 mbutils = { path = "../../backend/utils/mb/mbutils" }
 wchar = { path = "../../common/wchar" }
 arrayfuncs = { path = "../../backend/utils/adt/arrayfuncs" }
+stringinfo = { path = "../../_support/types/stringinfo" }
+pg_clock = { path = "../../port/pg_clock" }
 # CHECK_FOR_INTERRUPTS in the bcrypt/sha-crypt cost loops (C parity).
 postgres_seams = { path = "../../backend/tcop/postgres_seams" }
 funcapi = { path = "../../backend/utils/fmgr/funcapi" }

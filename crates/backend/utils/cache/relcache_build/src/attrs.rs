@@ -17,7 +17,7 @@ use types_tuple::{
     ATTNULLABLE_INVALID, ATTNULLABLE_UNKNOWN, ATTNULLABLE_VALID,
 };
 
-use crate::{getattr, name_from, oid_key, req, scan_key};
+use crate::{getattr, name_from, oid_key, req, scan_key, CatalogRow};
 
 const Anum_pg_attribute_attrelid: i32 = 1;
 const Anum_pg_attribute_attnum: i32 = 5;
@@ -50,13 +50,12 @@ const ATTRIBUTE_GENERATED_VIRTUAL: i8 = b'v' as i8;
 // descriptor than the heap tuples carry.
 pub(crate) fn relation_build_tuple_desc(
     mcx: Mcx<'static>,
+    smcx: Mcx<'_>,
     relid: Oid,
     form: &FormData_pg_class,
     relnatts: i16,
     relchecks: i16,
 ) -> PgResult<Rc<TupleDescData<'static>>> {
-    let cx = MemoryContext::new("RelationBuildTupleDesc");
-    let smcx = cx.mcx();
     let rel = table::table_open(smcx, ATTRIBUTE_RELATION_ID, AccessShareLock)?;
     let keys = [
         oid_key(Anum_pg_attribute_attrelid, relid),
@@ -76,18 +75,21 @@ pub(crate) fn relation_build_tuple_desc(
         &keys,
     )?;
     let mut rows: PgVec<'_, FormData_pg_attribute> = PgVec::new_in(smcx);
-    let mut missing_pairs: PgVec<'static, (i16, Datum)> = PgVec::new_in(mcx);
+    let mut missing_pairs: Vec<(i16, Datum, Option<PgVec<'_, u8>>)> = Vec::new();
     while let Some(tup) = genam::systable_getnext(smcx, &mut scan)? {
         let a = decode(rel.descr(), tup, relid)?;
         if a.attnum <= 0 || a.attnum > relnatts {
             return Err(invalid_attribute_number(a.attnum, form));
         }
         if a.atthasmissing {
-            if let Some(v) = attr_missing_fetch(mcx, smcx, rel.descr(), tup, &a)? {
-                missing_pairs.push((a.attnum, v));
+            if let Some((v, image)) = attr_missing_fetch(smcx, rel.descr(), tup, &a)? {
+                missing_pairs.push((a.attnum, v, image));
             }
         }
         rows.push(a);
+        if rows.len() >= relnatts.max(0) as usize {
+            break;
+        }
     }
     genam::systable_endscan(smcx, scan)?;
     rel.close(AccessShareLock)?;
@@ -158,23 +160,25 @@ pub(crate) fn relation_build_tuple_desc(
                 }
             }
         }
-        let mut missing: PgVec<'static, types_tuple::AttrMissing> = PgVec::new_in(mcx);
-        if has_missing {
-            missing
-                .try_reserve_exact(natts)
-                .map_err(|_| Box::new(mcx.oom(natts * core::mem::size_of::<types_tuple::AttrMissing>())))?;
-            missing.resize(
-                natts,
-                types_tuple::AttrMissing { am_present: false, am_value: Datum::null() },
-            );
-            for &(attnum, v) in missing_pairs.iter() {
-                missing[attnum as usize - 1] =
-                    types_tuple::AttrMissing { am_present: true, am_value: v };
-            }
-        }
+        let (missing, missing_store) = if has_missing {
+            let values: Vec<(usize, tupdesc::MissingValue<'_>)> = missing_pairs
+                .iter()
+                .map(|(attnum, v, image)| {
+                    let value = match image {
+                        Some(b) => tupdesc::MissingValue::ByRef(b),
+                        None => tupdesc::MissingValue::ByVal(*v),
+                    };
+                    (*attnum as usize - 1, value)
+                })
+                .collect();
+            tupdesc::build_missing(mcx, natts, &values)?
+        } else {
+            (PgVec::new_in(mcx), PgVec::new_in(mcx))
+        };
         td.constr = Some(mcx::box_new_in(
             mcx,
             TupleConstr {
+                missing_store,
                 num_defval: defval.len() as u16,
                 num_check: check.len() as u16,
                 relchecks,
@@ -476,15 +480,15 @@ fn extract_not_null_column(
     Ok(elems[0].as_i16())
 }
 
-// relcache.c attrmiss arm: unwrap the 1-element attmissingval array; by-ref
-// values are datumCopy'd into the cache context (the tuple dies with smcx).
-fn attr_missing_fetch(
-    mcx: Mcx<'static>,
-    smcx: Mcx<'_>,
+// relcache.c attrmiss arm: unwrap the 1-element attmissingval array; a by-ref
+// image is copied out of the scan tuple (datumCopy lands in the descriptor's
+// missing store at build time).
+fn attr_missing_fetch<'s>(
+    smcx: Mcx<'s>,
     td: &TupleDescData<'_>,
     tup: &HeapTupleData<'_>,
     a: &FormData_pg_attribute,
-) -> PgResult<Option<Datum>> {
+) -> PgResult<Option<(Datum, Option<PgVec<'s, u8>>)>> {
     const Anum_pg_attribute_attmissingval: i32 = 25;
     let (val, isnull) = getattr(td, tup, Anum_pg_attribute_attmissingval);
     if isnull {
@@ -509,7 +513,7 @@ fn attr_missing_fetch(
     assert!(elems.len() == 1, "attmissingval with {} entries", elems.len());
     let v = elems[0];
     if a.attbyval {
-        return Ok(Some(v));
+        return Ok(Some((v, None)));
     }
     let src = v.as_usize() as *const u8;
     let len = if a.attlen > 0 {
@@ -521,36 +525,44 @@ fn attr_missing_fetch(
     };
     // SAFETY: `len` bytes readable at src per the array image layout.
     let bytes = unsafe { std::slice::from_raw_parts(src, len) };
-    let copy = mcx::slice_borrow_in(mcx, bytes)?;
-    Ok(Some(Datum::from_usize(copy.as_ptr() as usize)))
+    let mut image: PgVec<'s, u8> = mcx::vec_with_capacity_in(smcx, len)?;
+    mcx::vec_append_bytes(&mut image, bytes)?;
+    Ok(Some((Datum::null(), Some(image))))
 }
 
+const ATTRIBUTE_FIXED_NATTS: i32 = 20;
+
+// RelationBuildTupleDesc (relcache.c:556) copies the fixed part with one
+// memcpy(attp, GETSTRUCT(tup), ATTRIBUTE_FIXED_PART_SIZE); every pg_attribute
+// row has nulls past it (CatalogRow).
 pub(crate) fn decode(
     td: &TupleDescData<'_>,
     tup: &HeapTupleData<'_>,
     relid: Oid,
 ) -> PgResult<FormData_pg_attribute> {
+    let row = CatalogRow::new(td, tup, ATTRIBUTE_FIXED_NATTS);
+    let get = |attno: i32| row.req(attno);
     let a = FormData_pg_attribute {
-        attrelid: req(td, tup, 1)?.as_oid(),
-        attname: name_from(tup, req(td, tup, 2)?),
-        atttypid: req(td, tup, 3)?.as_oid(),
-        attlen: req(td, tup, 4)?.as_i16(),
-        attnum: req(td, tup, 5)?.as_i16(),
-        atttypmod: req(td, tup, 6)?.as_i32(),
-        attndims: req(td, tup, 7)?.as_i16(),
-        attbyval: req(td, tup, 8)?.as_bool(),
-        attalign: req(td, tup, 9)?.as_i8(),
-        attstorage: req(td, tup, 10)?.as_i8(),
-        attcompression: req(td, tup, 11)?.as_i8(),
-        attnotnull: req(td, tup, 12)?.as_bool(),
-        atthasdef: req(td, tup, 13)?.as_bool(),
-        atthasmissing: req(td, tup, 14)?.as_bool(),
-        attidentity: req(td, tup, 15)?.as_i8(),
-        attgenerated: req(td, tup, 16)?.as_i8(),
-        attisdropped: req(td, tup, 17)?.as_bool(),
-        attislocal: req(td, tup, 18)?.as_bool(),
-        attinhcount: req(td, tup, 19)?.as_i16(),
-        attcollation: req(td, tup, 20)?.as_oid(),
+        attrelid: get(1)?.as_oid(),
+        attname: name_from(tup, get(2)?),
+        atttypid: get(3)?.as_oid(),
+        attlen: get(4)?.as_i16(),
+        attnum: get(5)?.as_i16(),
+        atttypmod: get(6)?.as_i32(),
+        attndims: get(7)?.as_i16(),
+        attbyval: get(8)?.as_bool(),
+        attalign: get(9)?.as_i8(),
+        attstorage: get(10)?.as_i8(),
+        attcompression: get(11)?.as_i8(),
+        attnotnull: get(12)?.as_bool(),
+        atthasdef: get(13)?.as_bool(),
+        atthasmissing: get(14)?.as_bool(),
+        attidentity: get(15)?.as_i8(),
+        attgenerated: get(16)?.as_i8(),
+        attisdropped: get(17)?.as_bool(),
+        attislocal: get(18)?.as_bool(),
+        attinhcount: get(19)?.as_i16(),
+        attcollation: get(ATTRIBUTE_FIXED_NATTS)?.as_oid(),
     };
     if a.attnum <= 0 {
         return Err(invalid_attnum(a.attnum, relid));

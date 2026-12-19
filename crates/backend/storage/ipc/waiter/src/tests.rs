@@ -425,3 +425,178 @@ fn io_wait_with_degrades_to_blocking_reap_when_owner_never_reaps() {
     assert_eq!(outcome, io::IoWaitOutcome::Reaped);
     assert!(reaped.load(Ordering::Relaxed));
 }
+
+// -- signal-route unpark (fp-ipc-b1#1) ---------------------------------------
+//
+// The postmaster's sigaction handlers reach SetLatch -> unpark; C's SetLatch
+// is handler-safe (latch.c:290), so the route must never block on the slot
+// mutex the interrupted thread itself may hold.
+
+#[cfg(not(target_family = "wasm"))]
+mod signal_route {
+    use super::*;
+
+    static HANDLE_WORD: AtomicU64 = AtomicU64::new(0);
+    static HANDLER_RESULT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+    extern "C" fn on_signal(_sig: i32) {
+        let r = match unpark_word_from_signal(HANDLE_WORD.load(Ordering::SeqCst)) {
+            Unparked::Delivered => 0,
+            Unparked::Pending => 1,
+            Unparked::Stale => 2,
+        };
+        HANDLER_RESULT.store(r, Ordering::SeqCst);
+    }
+
+    fn install(handler: usize) -> libc::sigaction {
+        // SAFETY: standard sigaction install/restore on a test-private signal.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = handler;
+            libc::sigfillset(&mut sa.sa_mask);
+            sa.sa_flags = libc::SA_RESTART;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGUSR2, &sa, &mut old);
+            old
+        }
+    }
+
+    /// The worst point: the signal lands while THIS thread holds its own
+    /// slot mutex (the begin_fd_park / issue_token window). The blocking
+    /// unpark would self-deadlock here; the signal route must return, leave
+    /// the wake latched, and have written the self-pipe byte.
+    #[test]
+    fn delivered_while_this_thread_holds_its_slot_mutex() {
+        ensure_wake_pipe().expect("wake pipe");
+        HANDLE_WORD.store(current_handle().as_u64(), Ordering::SeqCst);
+        HANDLER_RESULT.store(u64::MAX, Ordering::SeqCst);
+        let old = install(on_signal as extern "C" fn(i32) as usize);
+
+        let guard = global::lock_current_slot_for_test();
+        // SAFETY: raise(2) delivers synchronously to the calling thread.
+        unsafe { libc::raise(libc::SIGUSR2) };
+        drop(guard);
+        // SAFETY: restore the previous disposition.
+        unsafe { libc::sigaction(libc::SIGUSR2, &old, std::ptr::null_mut()) };
+
+        assert_eq!(HANDLER_RESULT.load(Ordering::SeqCst), 0, "handler did not run to Delivered");
+        // The byte is in the pipe (a kernel block would have ended)...
+        let mut b = [0u8; 1];
+        // SAFETY: 1-byte read from this thread's nonblocking wake pipe.
+        let n = unsafe { libc::read(wake_read_fd(), b.as_mut_ptr().cast(), 1) };
+        assert_eq!(n, 1, "no wake byte in the self-pipe");
+        // ...and the notification is latched for the next park.
+        assert!(!begin_fd_park(), "signal wake not latched");
+        assert_eq!(park_timeout(Duration::from_millis(0)), ParkResult::TimedOut);
+    }
+
+    /// A peer holding the target slot's mutex (an unpark in flight) must not
+    /// block the signal route either; the owner's next park sees the wake.
+    #[test]
+    fn does_not_block_on_a_mutex_held_by_another_thread() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (held2, release2) = (Arc::clone(&held), Arc::clone(&release));
+        let t = std::thread::spawn(move || {
+            tx.send(current_handle()).unwrap();
+            let g = global::lock_current_slot_for_test();
+            held2.store(true, Ordering::SeqCst);
+            while !release2.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            drop(g);
+            park()
+        });
+        let h = rx.recv().unwrap();
+        while !held.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(unpark_word_from_signal(h.as_u64()), Unparked::Delivered);
+        assert!(start.elapsed() < Duration::from_millis(200), "signal route blocked");
+        release.store(true, Ordering::SeqCst);
+        assert_eq!(t.join().unwrap(), ParkResult::Notified);
+    }
+
+    /// Uncontended, the route is the ordinary transition (Pending latches,
+    /// the next park consumes it exactly once) and stale handles are no-ops.
+    #[test]
+    fn uncontended_is_the_ordinary_transition() {
+        let h = current_handle();
+        assert_eq!(unpark_word_from_signal(h.as_u64()), Unparked::Pending);
+        assert_eq!(park(), ParkResult::Notified);
+        assert_eq!(park_timeout(Duration::from_millis(5)), ParkResult::TimedOut);
+        assert_eq!(unpark_word_from_signal(0), Unparked::Stale);
+        let stale = WakerHandle::new(h.unpack().0, h.unpack().1.wrapping_add(7));
+        assert_eq!(unpark_word_from_signal(stale.as_u64()), Unparked::Stale);
+    }
+}
+
+// fp-ipc-b1#2: C's latch wait infrastructure (latch.c InitializeLatchWaitSet)
+// is per-process with no owner cap short of MAX_BACKENDS (262143); the waiter
+// slab behind it must scale with the configured backend count instead of
+// failing InitializeWaitEventSupport (ensure_wake_pipe EAGAIN) for the
+// 8193rd concurrent owner.
+#[test]
+fn waiter_slab_scales_with_configured_backends() {
+    // ipci sizes this from MaxLivePostmasterChildren() + 1 at shmem init.
+    WaiterSlabInit(64);
+    // 32 slots stay free for the other tests running in this process.
+    let want = WAITER_CAP + 32;
+    let mut got = Vec::with_capacity(want);
+    while got.len() < want {
+        match global::try_allocate_slot() {
+            Some(idx) => got.push(idx),
+            None => break,
+        }
+    }
+    let high = got.iter().copied().max().unwrap_or(0);
+    let ext_idx = got.iter().copied().find(|&i| i >= WAITER_CAP);
+    // Handles into the extension route exactly like boot-slab handles.
+    let routed = ext_idx.map(|idx| {
+        let h = WakerHandle::new(idx, 0);
+        (unpark(h), describe_word(h.as_u64()))
+    });
+    for idx in got.iter().copied() {
+        global::release_slot_for_test(idx);
+    }
+    assert_eq!(got.len(), want, "slab exhausted after {} slots", got.len());
+    assert!(high >= WAITER_CAP, "high water {high} never left the boot slab");
+    let (unparked, described) = routed.expect("no extension slot allocated");
+    assert_eq!(unparked, Unparked::Pending);
+    assert_eq!(
+        described,
+        format!("waiter:slot={} tok=0 state=notified", ext_idx.unwrap())
+    );
+}
+
+/// D4484: `Slot::owner_token` (current_handle's lock-free read) is the token under the mutex through a slot's whole
+/// life (issue, reissue at a pooled-thread reuse, retire, the next owner's issue), and `current_handle` publishes the
+/// same handle the locked read did: an unpark through it reaches this thread, one through the pre-reissue handle is
+/// Stale.
+#[test]
+fn owner_token_is_the_locked_token_through_a_slot_life() {
+    let slot: &'static Slot = Box::leak(Box::new(Slot::new()));
+    let locked = |s: &Slot| s.lock().token;
+    assert_eq!(slot.owner_token(), locked(slot));
+    let t = slot.issue_token();
+    assert_eq!(slot.owner_token(), t);
+    let t2 = slot.reissue_token();
+    assert_ne!(t2, t);
+    assert_eq!(slot.owner_token(), t2);
+    let _ = slot.retire_token();
+    assert_eq!(slot.owner_token(), locked(slot));
+    let t3 = slot.issue_token();
+    assert_eq!(slot.owner_token(), t3);
+    assert_ne!(t3, t2);
+
+    let before = current_handle();
+    assert_eq!(current_handle(), before, "the handle is stable between reissues");
+    reissue_current_token();
+    let after = current_handle();
+    assert_ne!(after, before, "a reissue publishes a fresh handle");
+    assert_eq!(unpark(before), Unparked::Stale, "the old incarnation's handle no longer wakes this thread");
+    assert_eq!(unpark(after), Unparked::Pending);
+    assert_eq!(park(), ParkResult::Notified);
+}

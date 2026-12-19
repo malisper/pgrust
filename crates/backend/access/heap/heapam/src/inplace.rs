@@ -1,4 +1,5 @@
 // heapam.c inplace lane.
+use ::elog::CritSection;
 use ::mcx::Mcx;
 use ::tableam_vocab::TM_Result;
 use ::types_core::{Buffer, CommandId};
@@ -163,42 +164,39 @@ pub fn heap_inplace_update_and_unlock(
     // XLogInsert in the reverse order can let datfrozenxid overtake
     // relfrozenxid (heapam.c's D/R scenario).
     let my_proc = lmgr_proc::MyProc().map(lmgr_proc::GetPGProcByNumber);
-    if let Some(proc) = my_proc {
-        use core::sync::atomic::Ordering::Relaxed;
-        use ::types_storage::storage::DELAY_CHKPT_START;
-        debug_assert_eq!(proc.delayChkptFlags.load(Relaxed) & DELAY_CHKPT_START, 0);
-        init_small::globals::StartCriticalSection();
-        proc.delayChkptFlags.fetch_or(DELAY_CHKPT_START, Relaxed);
-    } else {
-        // MyProc is unset only in single-threaded unit harnesses.
-        init_small::globals::StartCriticalSection();
-    }
+    // heapam.c:6825 START_CRIT_SECTION() .. :6886 END (MyProc is unset only
+    // in single-threaded unit harnesses).
+    CritSection::run(|| {
+        if let Some(proc) = my_proc {
+            use core::sync::atomic::Ordering::Relaxed;
+            use ::types_storage::storage::DELAY_CHKPT_START;
+            debug_assert_eq!(proc.delayChkptFlags.load(Relaxed) & DELAY_CHKPT_START, 0);
+            proc.delayChkptFlags.fetch_or(DELAY_CHKPT_START, Relaxed);
+        }
 
-    // An Err below leaves the critical section open so the escape check
-    // escalates it to PANIC, mirroring C's in-crit-section ereport promotion.
-    inplace_write_wal_and_page(
-        mcx,
-        relation,
-        tuple,
-        buffer,
-        src,
-        old_hoff,
-        newlen,
-        relcache_init_file_inval,
-        nmsgs,
-        &inval_messages,
-    )?;
+        inplace_write_wal_and_page(
+            mcx,
+            relation,
+            tuple,
+            buffer,
+            src,
+            old_hoff,
+            newlen,
+            relcache_init_file_inval,
+            nmsgs,
+            &inval_messages,
+        )?;
 
-    // Shared-queue invals before UnlockTuple (SearchSysCacheLocked1 assumes
-    // it), still inside the critical section, as in C.
-    inval::eoxact::AtInplace_Inval()?;
+        // Shared-queue invals before UnlockTuple, inside the section as in C.
+        inval::eoxact::AtInplace_Inval()?;
 
-    if let Some(proc) = my_proc {
-        use core::sync::atomic::Ordering::Relaxed;
-        use ::types_storage::storage::DELAY_CHKPT_START;
-        proc.delayChkptFlags.fetch_and(!DELAY_CHKPT_START, Relaxed);
-    }
-    init_small::globals::EndCriticalSection();
+        if let Some(proc) = my_proc {
+            use core::sync::atomic::Ordering::Relaxed;
+            use ::types_storage::storage::DELAY_CHKPT_START;
+            proc.delayChkptFlags.fetch_and(!DELAY_CHKPT_START, Relaxed);
+        }
+        Ok(())
+    })?;
 
     lmgr::UnlockTuple(relation, &tuple.t_self, InplaceUpdateTupleLock)?;
     inval::local::AcceptInvalidationMessages()?;
@@ -309,4 +307,47 @@ pub fn heap_inplace_unlock(
     lmgr::UnlockTuple(relation, &oldtup.t_self, InplaceUpdateTupleLock)?;
     inval::eoxact::ForgetInplace_Inval();
     Ok(())
+}
+
+/// pgrcolumnar LOCK-F3: overwrite the data of the tuple at `tid`, which the current (sub)transaction inserted and has
+/// not frozen (a tombstone heap's LOCK row, its insert the row's exclusive lock), with `data` (the same length), and
+/// stamp it with command id `cid`. One XLOG_HEAP_INPLACE record (no invalidations: not a catalog); redo copies the
+/// data. No other transaction can see the tuple as visible meanwhile (its inserter is running), and an abort takes
+/// it away whole, so an in-place change is safe; the command id is backend-local and needs no WAL.
+pub fn heap_overwrite_own_insert(
+    mcx: Mcx<'_>,
+    relation: &RelationData<'_>,
+    tid: ::types_tuple::ItemPointerData,
+    data: &[u8],
+    cid: CommandId,
+) -> PgResult<()> {
+    let buffer = bufmgr_seams::read_buffer::call(relation, ItemPointerGetBlockNumber(&tid))?;
+    bufmgr_seams::lock_buffer::call(buffer, BUFFER_LOCK_EXCLUSIVE)?;
+    let mut tup = on_page_tuple(relation, buffer, tid);
+    let xid = xact_seams::get_current_transaction_id::call()?;
+    let hoff = tup.t_data().t_hoff;
+    let ok = tup.t_data().xmin_raw() == xid && !tup.t_data().xmin_frozen() && tup.t_len as usize - hoff as usize == data.len();
+    if !ok {
+        bufmgr_seams::lock_buffer::call(buffer, BUFFER_LOCK_UNLOCK)?;
+        bufmgr_seams::release_buffer::call(buffer)?;
+        return Err(Box::new(PgError::error("heap_overwrite_own_insert: not an unfrozen tuple of the current transaction, or a length mismatch")));
+    }
+    tup.t_data_mut().set_cmin(cid);
+    let none = ::mcx::PgVec::new_in(mcx);
+    // WAL before the page changes, as heap_inplace_update_and_unlock: DELAY_CHKPT_START keeps a checkpoint's redo
+    // pointer from passing the record while the buffer is not yet dirty
+    let my_proc = lmgr_proc::MyProc().map(lmgr_proc::GetPGProcByNumber);
+    init_small::globals::StartCriticalSection();
+    if let Some(proc) = my_proc {
+        use core::sync::atomic::Ordering::Relaxed;
+        proc.delayChkptFlags.fetch_or(::types_storage::storage::DELAY_CHKPT_START, Relaxed);
+    }
+    // unlocks the buffer
+    inplace_write_wal_and_page(mcx, relation, &tup, buffer, data, hoff, data.len(), false, 0, &none)?;
+    if let Some(proc) = my_proc {
+        use core::sync::atomic::Ordering::Relaxed;
+        proc.delayChkptFlags.fetch_and(!::types_storage::storage::DELAY_CHKPT_START, Relaxed);
+    }
+    init_small::globals::EndCriticalSection();
+    bufmgr_seams::release_buffer::call(buffer)
 }

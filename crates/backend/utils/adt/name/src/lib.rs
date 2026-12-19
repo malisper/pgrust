@@ -12,7 +12,7 @@ use types_core::{Oid, C_COLLATION_OID, NAMEDATALEN};
 use types_error::{ErrorLocation, PgResult, ERRCODE_NAME_TOO_LONG, ERROR};
 use types_tuple::NameData;
 
-pub(crate) const NAMELEN: usize = NAMEDATALEN as usize;
+pub const NAMELEN: usize = NAMEDATALEN as usize;
 
 pub fn namein(s: &[u8]) -> NameData {
     let mut len = s.len();
@@ -22,6 +22,20 @@ pub fn namein(s: &[u8]) -> NameData {
     let mut result = NameData::default();
     result.data[..len].copy_from_slice(&s[..len]);
     result
+}
+
+/// Reads only through the NUL: btree name_ops keys are stored as cstring (#2722).
+pub(crate) unsafe fn name_block_from_ptr(p: *const u8) -> [u8; NAMELEN] {
+    let mut out = [0u8; NAMELEN];
+    for (i, slot) in out.iter_mut().enumerate() {
+        // SAFETY: caller: `p` is readable through its NUL or NAMEDATALEN bytes.
+        let c = unsafe { p.add(i).read() };
+        if c == 0 {
+            break;
+        }
+        *slot = c;
+    }
+    out
 }
 
 pub fn nameout_into(s: &NameData, buf: &mut Vec<u8>) {

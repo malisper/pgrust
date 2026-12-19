@@ -20,6 +20,9 @@ thread_local! {
     static WIRE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static INPUT_POS: Cell<usize> = const { Cell::new(0) };
+    // param_text_is_kept_when_the_input_function_enables_logging: int4in
+    // flips log_parameter_max_length_on_error, int4out errors.
+    static PARAM_LOG_PROBE: Cell<bool> = const { Cell::new(false) };
     static CURRENT_RESOWNER: Cell<types_resowner::ResourceOwner> =
         const { Cell::new(types_resowner::ResourceOwner::NULL) };
     static SNAPSHOT_REFS: RefCell<Vec<(types_resowner::ResourceOwner, usize)>> =
@@ -35,6 +38,53 @@ pub(crate) static LOCK_TIMEOUT_INDICATOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static STMT_TIMEOUT_INDICATOR: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+// Timer-thread stand-in for ProcessTimeoutInterrupt: armed, the first drain
+// "posts" (the SIGALRM edge lands right after it); the next drain fires the
+// pended StatementTimeoutHandler.
+pub(crate) static TIMER_POST_ON_DRAIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static TIMER_POSTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+// The arming test's thread: the flags are process-global, the drains per
+// session thread.
+pub(crate) static TIMER_ARMED_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+// D380: the thread whose next drain delivers a late fire (cancel + the abort
+// byte raised after ProcessInterrupts' top clear); the same set-once seam, so
+// one stub serves both tests.
+pub(crate) static LATE_FIRE: std::sync::Mutex<Option<std::thread::ThreadId>> =
+    std::sync::Mutex::new(None);
+
+pub(crate) fn install_timeout_drain_stub() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| timeout_seams::process_timeout_interrupt::set(timeout_drain_stub));
+}
+
+fn timeout_drain_stub() {
+    use std::sync::atomic::Ordering::SeqCst;
+    {
+        let mut late = LATE_FIRE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if *late == Some(std::thread::current().id()) {
+            *late = None;
+            // the fire as the drain sees it: its handler's cancel, and the byte raised after the top clear
+            init_small::globals::SetQueryCancelPending(true);
+            init_small::globals::SetAbortPending(true);
+            return;
+        }
+    }
+    if *TIMER_ARMED_THREAD.lock().unwrap() != Some(std::thread::current().id()) {
+        return;
+    }
+    if TIMER_POSTED.swap(false, SeqCst) {
+        STMT_TIMEOUT_INDICATOR.store(true, SeqCst);
+        init_small::globals::SetQueryCancelPending(true);
+        init_small::globals::SetInterruptPending(true);
+    } else if TIMER_POST_ON_DRAIN.swap(false, SeqCst) {
+        TIMER_POSTED.store(true, SeqCst);
+        init_small::globals::SetInterruptPending(true);
+    }
+}
 
 pub(crate) fn install_shared_stubs() {
     static ONCE: Once = Once::new();
@@ -59,7 +109,11 @@ pub(crate) fn install_shared_stubs() {
         waitevent_seams::pgstat_report_wait_end::set(|| {});
         waitevent_seams::pgstat_reset_wait_event_storage::set(|| {});
         ipc_seams::on_shmem_exit::set(|_, _| {});
-        ipc_seams::proc_exit::set(|code, _pid| panic!("proc_exit({code})"));
+        // D2933: the stub exits as the real proc_exit does (an exit unwind);
+        // a plain panic here would be C's abort() at the statement boundary
+        ipc_seams::proc_exit::set(|code, _pid| {
+            std::panic::panic_any(ipc::ProcExitThread { code })
+        });
         deadlock_seams::init_dead_lock_checking::set(|| Ok(()));
         pmsignal_seams::register_postmaster_child_active::set(|| {});
         syncrep_seams::sync_rep_cleanup_at_proc_exit::set(|| {});
@@ -114,6 +168,10 @@ pub(crate) fn install_shared_stubs() {
         pgstat_seams::pgstat_set_session_end_cause_fatal::set(|| {});
         miscinit::init_seams();
         init_small::init_seams();
+        // tcop's Bind / Describe / Execute / simple-query paths call the four gravity entry seams unguarded
+        // (gravity_entry_seams): installed here as the server's startup installs them (seams_init ->
+        // gravity_exec::init_seams), not stubbed, so these sessions run the entry the server runs.
+        gravity_exec::init_seams();
     });
 }
 
@@ -121,9 +179,9 @@ pub(crate) fn install_shared_proc_fixture() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         use init_small::globals as g;
-        g::SetMaxConnections(16);
+        g::SetMaxConnections(64);
         g::set_max_worker_processes(2);
-        g::SetMaxBackends(16 + 3 + 2 + 2 + 2);
+        g::SetMaxBackends(64 + 3 + 2 + 2 + 2);
         g::SetMyProcPid(778);
         g::SetMyDatabaseId(5);
 
@@ -315,6 +373,12 @@ fn install_catalog_fixture() {
     // Pre-SRF stubs kept verbatim (the trace fixture pins their exact cost
     // accounting); everything else resolves off the real builtin table.
     fmgr_seams::fmgr_info::set(|oid| match oid {
+        INT4IN if PARAM_LOG_PROBE.get() => {
+            Ok(FmgrInfo::new(int4in_enabling_param_logging, INT4IN, 1, true, false))
+        }
+        INT4OUT if PARAM_LOG_PROBE.get() => {
+            Ok(FmgrInfo::new(int4out_failing, INT4OUT, 1, true, false))
+        }
         INT4IN => Ok(FmgrInfo::new(adt_int::builtins::fc_int4in, INT4IN, 1, true, false)),
         INT4OUT => Ok(FmgrInfo::new(adt_int::builtins::fc_int4out, INT4OUT, 1, true, false)),
         2406 => Ok(FmgrInfo::new(adt_int::builtins::fc_int4recv, 2406, 1, true, false)),
@@ -474,11 +538,32 @@ fn install_catalog_fixture() {
             aggtransspace: 0,
         }))
     });
+    // Gravity binds every call it lowers, aggregates included (fmgr_info on aggfnoid): the
+    // pg_proc rows of count(*) / sum(int4), prosrc aggregate_dummy (pg_proc.dat 2803 / 2108).
+    syscache_seams::lookup_pg_proc_fmgr::set(|funcid| {
+        Ok(matches!(funcid, 2803 | 2108).then_some(syscache_seams::PgProcFmgrShape {
+            prolang: 12,
+            prorettype: INT8OID,
+            pronargs: if funcid == 2108 { 1 } else { 0 },
+            proisstrict: false,
+            proretset: false,
+            prosecdef: false,
+            proconfig_isnull: true,
+            xmin: 0,
+            tid: Default::default(),
+        }))
+    });
+    syscache_seams::lookup_pg_proc_prosrc::set(|cx, funcid| {
+        Ok(match funcid {
+            2803 | 2108 => Some(mcx::PgString::from_str_in("aggregate_dummy", cx)?),
+            _ => None,
+        })
+    });
     mbutils_seams::server_to_client_conversion_needed::set(|| false);
     mbutils_seams::pg_server_to_client::set(|_, _| Ok(None));
 }
 
-fn install_fixtures() {
+pub(crate) fn install_fixtures() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         std::env::set_var("PGRUST_TZDIR", "/usr/share/zoneinfo");
@@ -510,6 +595,9 @@ fn install_fixtures() {
         // generate_series row estimates ride clauses_seams::estimate_expression_value
         clauses::init_seams();
         execmain::init_seams();
+        // The row executor is deleted: the query descs are the Gravity entry's (seams_init's order: execmain's support
+        // answers first, then the entry, which keeps them as its Prev).
+        gravity_exec::admit::entry::init_seams();
         xact::init_seams();
         elog::init_seams();
         utility::init_seams();
@@ -636,6 +724,7 @@ fn run_session(input: Vec<u8>) -> Vec<u8> {
     INPUT.with(|q| *q.borrow_mut() = input);
     INPUT_POS.with(|c| c.set(0));
     PEAK_MESSAGE_USED.with(|c| c.set(0));
+    elog::config::set_where_to_send_output(CommandDest::Remote);
 
     let mut message_context = MemoryContext::new_bump("MessageContext-test");
     let mut state = LoopState {
@@ -643,13 +732,31 @@ fn run_session(input: Vec<u8>) -> Vec<u8> {
         idle_in_transaction_timeout_enabled: false,
         idle_session_timeout_enabled: false,
         idle_passivate_timeout_enabled: false,
+        log_defer_before: None,
     };
 
     for _ in 0..200 {
         PEAK_MESSAGE_USED.with(|c| c.set(c.get().max(message_context.used())));
         message_context.reset();
         let mcx = message_context.mcx();
-        match run_one_iteration(mcx, &mut state) {
+        let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_one_iteration(mcx, &mut state)
+        }));
+        let step = match step {
+            Ok(step) => step,
+            // D2933: the EOF proc_exit(0) leaves the statement boundary as
+            // its exit unwind; anything else goes on
+            Err(payload) => {
+                if payload
+                    .downcast_ref::<ipc::ProcExitThread>()
+                    .is_some_and(|e| e.code == 0)
+                {
+                    break;
+                }
+                std::panic::resume_unwind(payload);
+            }
+        };
+        match step {
             Ok(()) => {}
             Err(err) => {
                 if err.message.contains("proc_exit(0)") {
@@ -958,6 +1065,58 @@ fn generic_plan_reads_param_extern_from_bind() {
     assert_eq!((generic, custom), (1, 0), "plan cache chose the generic plan");
 }
 
+fn int4in_enabling_param_logging(
+    flinfo: Option<&mut FmgrInfo>,
+    fcinfo: &mut types_fmgr::FunctionCallInfoBaseData,
+) -> types_error::PgResult<datum::Datum> {
+    guc_tables::backing::set_log_parameter_max_length_on_error(-1);
+    adt_int::builtins::fc_int4in(flinfo, fcinfo)
+}
+
+fn int4out_failing(
+    _flinfo: Option<&mut FmgrInfo>,
+    _fcinfo: &mut types_fmgr::FunctionCallInfoBaseData,
+) -> types_error::PgResult<datum::Datum> {
+    elog::ereport(types_error::ERROR)
+        .errcode(types_error::ERRCODE_INTERNAL_ERROR)
+        .errmsg("int4out fixture refuses")
+        .finish(types_error::ErrorLocation::new("int.c", 1, "int4out"))?;
+    unreachable!()
+}
+
+// postgres.c:1879: the "save the parameter text for later logging" decision
+// follows the input call, so an input function that itself enables
+// log_parameter_max_length_on_error still gets the original spelling logged.
+#[test]
+fn param_text_is_kept_when_the_input_function_enables_logging() {
+    install_fixtures();
+    PARAM_LOG_PROBE.set(true);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+
+    // The error this test reads is the fixture int4out's, which only an fmgr call of int4out reaches. pgrust.point_path's
+    // portal (S0b) writes an int4 column's text with no fmgr call (gravity_wire's fast kinds: int4out's bytes), so the
+    // session runs with the path off, the road the test was written on.
+    let input: Vec<u8> = [
+        simple_query_msg("SET pgrust.point_path = off"),
+        parse_msg("k1", "SELECT $1", &[INT4OID]),
+        bind_msg("", "k1", &[b"007"]),
+        execute_msg("", 0),
+        sync_msg(),
+    ]
+    .concat();
+    let wire = run_session(input);
+    PARAM_LOG_PROBE.set(false);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+    let all = frames(&wire);
+    let err = all.iter().find(|(t, _)| *t == b'E').expect("int4out fixture error");
+    assert_eq!(error_field(&err.1, b'M').as_deref(), Some("int4out fixture refuses"));
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some("unnamed portal with parameters: $1 = '007'"),
+        "C keeps the client's spelling once the input call has run"
+    );
+}
+
 fn install_generate_series_fixture() {
     install_fixtures();
 }
@@ -1094,6 +1253,13 @@ fn simple_query_debug_print_gucs_emit_log_detail_pairs() {
             SEEN.lock().unwrap().push((e.message.clone(), e.detail.clone()));
         }
     }
+    // The capture opens after this thread served a Gravity statement once: the
+    // process's first serve arms the grant pool and logs it on the serving
+    // thread (exec's arm_grant_pool, once per process), so when this test is
+    // the first of the parallel session tests to serve, that line would land
+    // inside the capture.
+    let warm = "SELECT count(*) FROM generate_series(1, 1000)";
+    run_session([simple_query_msg(warm), msg(b'X', &[])].concat());
     SEEN.lock().unwrap().clear();
     let prev_hook = elog::sink::set_emit_log_hook(Some(capture));
     let sql = "SET debug_print_parse = on; \
@@ -1223,6 +1389,137 @@ fn simple_query_cursor_fetch_move_close_round_trip() {
         error_field(errs[0], b'M').as_deref(),
         Some("cursor \"c\" does not exist")
     );
+}
+
+// postgres.c:2263/2304: ParamsErrorCallback is on the stack during
+// PortalRun (the 25P01 WARNING carries the parameter context), and the
+// portal's params are forgotten once the commit destroyed their storage.
+#[test]
+fn execute_commit_with_bound_param_logs_context_and_survives_commit() {
+    install_generate_series_fixture();
+    guc_tables::backing::set_log_parameter_max_length_on_error(-1);
+    guc_tables::backing::set_log_min_duration_statement(0);
+
+    let input: Vec<u8> = [
+        parse_msg("", "COMMIT", &[INT4OID]),
+        bind_msg("", "", &[b"42"]),
+        execute_msg("", 0),
+        sync_msg(),
+        msg(b'X', &[]),
+    ]
+    .concat();
+    let wire = run_session(input);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+    guc_tables::backing::set_log_min_duration_statement(-1);
+    let all = frames(&wire);
+
+    let types: Vec<u8> = all.iter().map(|f| f.0).collect();
+    assert_eq!(types, vec![b'Z', b'1', b'2', b'N', b'C', b'Z'], "frame types: {types:?}");
+    let notice = &all[3].1;
+    assert_eq!(error_field(notice, b'C').as_deref(), Some("25P01"));
+    assert_eq!(
+        error_field(notice, b'W').as_deref(),
+        Some("unnamed portal with parameters: $1 = '42'")
+    );
+}
+
+// D3639: at the default log_parameter_max_length_on_error = 0 bind stores no
+// paramValuesStr, so ParamsErrorCallback adds nothing (params.c:407's early
+// return) and the frame is not registered at all: the same 25P01 WARNING
+// carries no portal context.
+#[test]
+fn execute_without_param_logging_adds_no_portal_context() {
+    install_generate_series_fixture();
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+
+    let input: Vec<u8> = [
+        parse_msg("", "COMMIT", &[INT4OID]),
+        bind_msg("", "", &[b"42"]),
+        execute_msg("", 0),
+        sync_msg(),
+        msg(b'X', &[]),
+    ]
+    .concat();
+    let wire = run_session(input);
+    let all = frames(&wire);
+
+    let types: Vec<u8> = all.iter().map(|f| f.0).collect();
+    assert_eq!(types, vec![b'Z', b'1', b'2', b'N', b'C', b'Z'], "frame types: {types:?}");
+    let notice = &all[3].1;
+    assert_eq!(error_field(notice, b'C').as_deref(), Some("25P01"));
+    assert_eq!(error_field(notice, b'W'), None, "no parameters were logged at bind");
+}
+
+// postgres.c:1804: the Bind context callback names the portal by its stored
+// (63-byte) name, not the wire name.
+#[test]
+fn bind_context_uses_stored_portal_name() {
+    install_generate_series_fixture();
+    guc_tables::backing::set_log_parameter_max_length_on_error(-1);
+    let long = "p".repeat(70);
+    let input: Vec<u8> = [
+        parse_msg("", "SELECT $1", &[INT4OID]),
+        bind_msg(&long, "", &[b"abc"]),
+        sync_msg(),
+        msg(b'X', &[]),
+    ]
+    .concat();
+    let wire = run_session(input);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+    let all = frames(&wire);
+
+    let errs: Vec<&Vec<u8>> = all.iter().filter(|(t, _)| *t == b'E').map(|(_, b)| b).collect();
+    assert_eq!(errs.len(), 1, "frame types: {:?}", all.iter().map(|f| f.0 as char).collect::<Vec<_>>());
+    let stored = "p".repeat(63);
+    assert_eq!(error_field(errs[0], b'C').as_deref(), Some("22P02"));
+    assert_eq!(
+        error_field(errs[0], b'W').as_deref(),
+        Some(format!("portal \"{stored}\" parameter $1 = 'abc'").as_str())
+    );
+}
+
+// exec_execute_message's params_errcxt (postgres.c) names the portal by its stored
+// (63-byte) name too, not the wire name GetPortalByName was given.
+#[test]
+fn execute_context_uses_stored_portal_name() {
+    install_fixtures();
+    PARAM_LOG_PROBE.set(true);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+    let long = "q".repeat(70);
+    let input: Vec<u8> = [
+        parse_msg("k2", "SELECT $1", &[INT4OID]),
+        bind_msg(&long, "k2", &[b"7"]),
+        execute_msg(&long, 0),
+        sync_msg(),
+    ]
+    .concat();
+    let wire = run_session(input);
+    PARAM_LOG_PROBE.set(false);
+    guc_tables::backing::set_log_parameter_max_length_on_error(0);
+    let all = frames(&wire);
+    let err = all.iter().find(|(t, _)| *t == b'E').expect("int4out fixture error");
+    assert_eq!(error_field(&err.1, b'M').as_deref(), Some("int4out fixture refuses"));
+    let stored = "q".repeat(63);
+    assert_eq!(
+        error_field(&err.1, b'W').as_deref(),
+        Some(format!("portal \"{stored}\" with parameters: $1 = '7'").as_str())
+    );
+}
+
+// postgres.c:1475: the multi-command Parse error carries C's source location.
+#[test]
+fn parse_multiple_commands_error_carries_c_location() {
+    install_generate_series_fixture();
+    let input: Vec<u8> =
+        [parse_msg("", "SELECT 1; SELECT 2", &[]), sync_msg(), msg(b'X', &[])].concat();
+    let wire = run_session(input);
+    let all = frames(&wire);
+    let errs: Vec<&Vec<u8>> = all.iter().filter(|(t, _)| *t == b'E').map(|(_, b)| b).collect();
+    assert_eq!(errs.len(), 1);
+    assert_eq!(error_field(errs[0], b'C').as_deref(), Some("42601"));
+    assert_eq!(error_field(errs[0], b'F').as_deref(), Some("postgres.c"));
+    assert_eq!(error_field(errs[0], b'L').as_deref(), Some("1475"));
+    assert_eq!(error_field(errs[0], b'R').as_deref(), Some("exec_parse_message"));
 }
 
 #[test]

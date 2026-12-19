@@ -413,7 +413,7 @@ fn checkAllTheSame(
     if let Some(labels) = out.node_labels.as_mut() {
         let the_label = labels[the_node as usize];
         labels.clear();
-        labels.resize(out.n_nodes, the_label);
+        ::mcx::pgvec_resize(labels, out.n_nodes, the_label)?;
     }
 
     Ok(true)
@@ -443,7 +443,7 @@ fn doPickSplit<'m>(
     // borrowed old leaf images: (page item slices stay valid under our locks)
     let mut old_leaf_offs: PgVec<'m, OffsetNumber> = ::mcx::vec_with_capacity_in(mcx, n)?;
     // droppy elements (ItupBuf wraps PgVec): std Vec, not the no-drop arena
-    let mut new_leafs: Vec<ItupBuf<'m>> = Vec::with_capacity(n);
+    let mut new_leafs: Vec<ItupBuf<'m>> = ::mcx::std_vec_with_capacity("access", n)?;
     let mut leaf_page_select: PgVec<'m, u8> = ::mcx::vec_with_capacity_in(mcx, n)?;
 
     xlrec.stateSrc = spgxlogState {
@@ -570,7 +570,7 @@ fn doPickSplit<'m>(
         out.has_prefix = false;
         out.n_nodes = 1;
         out.node_labels = None;
-        out.map_tuples_to_nodes.resize(n_tuples, 0);
+        ::mcx::pgvec_resize(&mut out.map_tuples_to_nodes, n_tuples, 0)?;
 
         for i in 0..n_tuples {
             if natts > 1 {
@@ -609,7 +609,7 @@ fn doPickSplit<'m>(
     };
 
     // form nodes + inner tuple
-    let mut node_imgs: Vec<ItupBuf<'m>> = Vec::with_capacity(out.n_nodes);
+    let mut node_imgs: Vec<ItupBuf<'m>> = ::mcx::std_vec_with_capacity("access", out.n_nodes)?;
     for i in 0..out.n_nodes {
         let (label, labelisnull) = match out.node_labels.as_ref() {
             Some(l) => (l[i], false),
@@ -636,7 +636,7 @@ fn doPickSplit<'m>(
 
     // per-node space accounting
     let mut leaf_sizes: PgVec<'m, i32> = PgVec::new_in(mcx);
-    leaf_sizes.resize(out.n_nodes, 0);
+    ::mcx::pgvec_resize(&mut leaf_sizes, out.n_nodes, 0)?;
     for i in 0..max_to_include {
         let nn = picksplit_node_index(out.map_tuples_to_nodes[i], out.n_nodes)?;
         leaf_sizes[nn] += (new_leafs[i].size() + SIZEOF_ITEM_ID_DATA) as i32;
@@ -682,7 +682,7 @@ fn doPickSplit<'m>(
         }
         // BUG-GUARD: nToInsert semantics — C counts live old tuples
         // (n_tuples-1) plus optionally the new one
-        leaf_page_select.resize(n_to_insert, 0);
+        ::mcx::pgvec_resize(&mut leaf_page_select, n_to_insert, 0)?;
     } else if n_tuples == 1 && total_leaf_sizes > SPGIST_PAGE_CAPACITY {
         new_leaf_buffer = InvalidBuffer;
         debug_assert!(include_new);
@@ -698,7 +698,7 @@ fn doPickSplit<'m>(
         xlrec.initDest = init_dest;
 
         let mut node_page_select: PgVec<'m, u8> = PgVec::new_in(mcx);
-        node_page_select.resize(out.n_nodes, 0);
+        ::mcx::pgvec_resize(&mut node_page_select, out.n_nodes, 0)?;
 
         let mut curspace = current_free_space as i64;
         let mut newspace = buf_page_mut(new_leaf_buffer).as_ref().exact_free_space() as i64;
@@ -1346,7 +1346,7 @@ fn spgSplitNodeAction<'m>(
         let inner = item_slice(&pr, current.offnum);
         let inner_hdr = SpGistInnerTupleHeader::decode(inner);
 
-        let mut prefix_nodes: Vec<ItupBuf<'m>> = Vec::with_capacity(prefixNNodes as usize);
+        let mut prefix_nodes: Vec<ItupBuf<'m>> = ::mcx::std_vec_with_capacity("access", prefixNNodes as usize)?;
         for i in 0..prefixNNodes as usize {
             let (label, labelisnull) = if prefixNodeLabels.is_null() {
                 (Datum::null(), true)
@@ -1528,6 +1528,7 @@ pub fn spgdoinsert<'m>(
     let mut leaf_datums = [Datum::null(); K];
 
     if !isnull {
+        state.require_choose()?;
         if state.has_compress() {
             leaf_datums[spgKeyColumn] = state.call_compress(mcx, datums[spgKeyColumn])?;
         } else {
@@ -1732,16 +1733,19 @@ pub fn spgdoinsert<'m>(
                     )
                 };
 
-                let mut out = spgChooseOut::None;
-                if !isnull {
-                    state.call_choose(mcx, &in_choose, &mut out)?;
+                let mut out = if !isnull {
+                    let mut slot = core::mem::MaybeUninit::new(spgChooseOut::None);
+                    // SAFETY: seeded with a valid variant; the proc's write is
+                    // validated by choose_result before the slot is read as an enum.
+                    state.call_choose(mcx, &in_choose, unsafe { slot.assume_init_mut() })?;
+                    choose_result(slot)?
                 } else {
-                    out = spgChooseOut::MatchNode {
+                    spgChooseOut::MatchNode {
                         nodeN: 0,
                         levelAdd: 0,
                         restDatum: Datum::null(),
-                    };
-                }
+                    }
+                };
 
                 if all_the_same {
                     resolve_all_the_same_choice(&mut out, n_nodes)?;
@@ -1795,9 +1799,7 @@ pub fn spgdoinsert<'m>(
                         spgSplitNodeAction(mcx, index, state, &mut current, &out)?;
                         continue;
                     }
-                    spgChooseOut::None => {
-                        panic!("unrecognized SPGiST choose result")
-                    }
+                    spgChooseOut::None => return Err(unrecognized_choose_result(0)),
                 }
             }
         }
@@ -1930,6 +1932,22 @@ fn check_split_tuple_output(prefixNNodes: i32, childNodeN: i32) -> PgResult<()> 
 
 /// spgdoinsert.c:2205-2218 — an allTheSame inner tuple admits no AddNode;
 /// a MatchNode descends into a random one of its nodes.
+// C (spgdoinsert.c:2317): elog(ERROR) on a resultType outside the enum.
+fn unrecognized_choose_result(result_type: i32) -> Box<PgError> {
+    Box::new(PgError::error(format!(
+        "unrecognized SPGiST choose result: {result_type}"
+    )))
+}
+
+fn choose_result(slot: core::mem::MaybeUninit<spgChooseOut>) -> PgResult<spgChooseOut> {
+    let tag = spgChooseOut::raw_result_type(&slot);
+    if !(1..=3).contains(&tag) {
+        return Err(unrecognized_choose_result(tag));
+    }
+    // SAFETY: the tag names a variant; every payload field is plain data.
+    Ok(unsafe { slot.assume_init() })
+}
+
 fn resolve_all_the_same_choice(out: &mut spgChooseOut, n_nodes: i32) -> PgResult<()> {
     match out {
         spgChooseOut::AddNode { .. } => {
@@ -1977,6 +1995,32 @@ mod opclass_output_guard_tests {
             picksplit_node_index(-1, 3),
             "inconsistent result of SPGiST picksplit function",
         );
+    }
+
+    // spgdoinsert.c:2317: a config proc installed as FUNCTION 2 (spgvalidate
+    // accepts the signature) writes its spgConfigOut through the choose out
+    // pointer; C reads resultType = prefixType (25) and raises elog(ERROR).
+    #[test]
+    fn foreign_write_through_choose_out_is_c_error() {
+        let mut slot = core::mem::MaybeUninit::new(spgChooseOut::None);
+        // SAFETY: a 16-byte spgConfigOut-shaped write inside the slot.
+        unsafe {
+            let p = slot.as_mut_ptr().cast::<u32>();
+            p.write(25);
+            p.add(1).write(25);
+            p.add(2).write(25);
+        }
+        assert_c_error(choose_result(slot).map(|_| ()), "unrecognized SPGiST choose result: 25");
+        assert_c_error(
+            choose_result(core::mem::MaybeUninit::new(spgChooseOut::None)).map(|_| ()),
+            "unrecognized SPGiST choose result: 0",
+        );
+        let out = spgChooseOut::AddNode { nodeLabel: Datum::null(), nodeN: 4 };
+        assert_eq!(spgChooseOut::raw_result_type(&core::mem::MaybeUninit::new(out)), 2);
+        match choose_result(core::mem::MaybeUninit::new(out)).unwrap() {
+            spgChooseOut::AddNode { nodeN: 4, .. } => {}
+            _ => panic!("valid variant must survive the tag check"),
+        }
     }
 
     // spgdoinsert.c:1100-1113

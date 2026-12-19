@@ -67,6 +67,7 @@ heapam = { path = "../../../access/heap/heapam" }
 nodemodifytable = { path = "../../../executor/nodemodifytable" }
 origin = { path = "../../origin" }
 pg_inherits = { path = "../../../catalog/pg_inherits" }
+resowner = { path = "../../../utils/resowner/resowner" }
 relcache = { path = "../../../utils/cache/relcache" }
 trigger = { path = "../../../commands/trigger" }
 types_trigger = { path = "../../../../_support/types/types_trigger" }
@@ -90,6 +91,7 @@ pgstat = { path = "../../../utils/activity/pgstat" }
 backend_status_seams = { path = "../../../utils/activity/backend_status_seams" }
 
 [dev-dependencies]
+waiteventset_seams = { path = "../../../storage/ipc/waiteventset_seams" }
 adt_int = { path = "../../../utils/adt/int" }
 wchar = { path = "../../../../common/wchar" }
 

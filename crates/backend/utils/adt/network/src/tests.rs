@@ -563,3 +563,18 @@ fn set_masklen_keeps_the_source_header() {
     assert_eq!(out.len(), 10);
     assert_eq!(&out[4..], &[PGSQL_AF_INET, 16, 192, 168, 1, 1]);
 }
+
+#[test]
+fn in_error_quotes_raw_input_bytes() {
+    let err = network_in(b"1.2.3.\xff".as_slice(), false, None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(b"invalid input syntax for type inet: \"1.2.3.\xff\"".as_slice())
+    );
+    let err = network_in(b"1.2.3.\xff".as_slice(), true, None).unwrap_err();
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(b"invalid input syntax for type cidr: \"1.2.3.\xff\"".as_slice())
+    );
+    assert!(network_in("junk", false, None).unwrap_err().message_raw.is_none());
+}

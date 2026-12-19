@@ -187,16 +187,43 @@ pub struct TidStore {
     tree: RadixTree<BlocktableEntry>,
 }
 
+const ALLOCSET_DEFAULT_INITSIZE: usize = 8 * 1024;
+const ALLOCSET_DEFAULT_MAXSIZE: usize = 8 * 1024 * 1024;
+
+fn local_max_block_size(max_bytes: usize) -> usize {
+    let mut max_block_size = ALLOCSET_DEFAULT_MAXSIZE;
+    while 16 * max_block_size > max_bytes && max_block_size > ALLOCSET_DEFAULT_INITSIZE {
+        max_block_size >>= 1;
+    }
+    max_block_size
+}
+
+// tidstore.c RT_PREFIX local_ts / shared_ts.
+const LOCAL_TS_NAMES: radixtree::RtClassNames = radixtree::rt_class_names!("local_ts");
+const SHARED_TS_NAMES: radixtree::RtClassNames = radixtree::rt_class_names!("shared_ts");
+
 impl TidStore {
-    /// `max_bytes` is a sizing hint only; drop is TidStoreDestroy. C caps the
-    /// context maxBlockSize at max_bytes/16 — mcx arenas grow on their own ladder.
-    pub fn create_local(parent: Mcx<'_>, _max_bytes: usize, insert_only: bool) -> PgResult<TidStore> {
+    /// Drop is TidStoreDestroy. tidstore.c:172: the context maxBlockSize is
+    /// the largest power of two no larger than max_bytes/16 (8 KiB floor), so
+    /// memory_usage grows in bounded steps against the VACUUM budget.
+    pub fn create_local(parent: Mcx<'_>, max_bytes: usize, insert_only: bool) -> PgResult<TidStore> {
         let rt_context = if insert_only {
-            parent.context().new_child_bump("TID storage")
+            parent
+                .context()
+                .new_child_bump_with_max_block_size("TID storage", local_max_block_size(max_bytes))
         } else {
             parent.context().new_child("TID storage")
         };
-        Ok(TidStore { tree: RadixTree::create_in(rt_context)? })
+        Ok(TidStore { tree: RadixTree::create_in(rt_context, &LOCAL_TS_NAMES)? })
+    }
+
+    /// Local storage; memory_usage is TidStoreCreateShared's DSA total size.
+    pub fn create_dsa_accounted(parent: Mcx<'_>, max_bytes: usize) -> PgResult<TidStore> {
+        let rt_context = parent
+            .context()
+            .new_child_bump_with_max_block_size("TID storage", local_max_block_size(max_bytes));
+        let dsa = radixtree::DsaSizeModel::for_tidstore(max_bytes)?;
+        Ok(TidStore { tree: RadixTree::create_in_dsa_accounted(rt_context, &SHARED_TS_NAMES, dsa)? })
     }
 
     /// Creates or replaces the entry for `blkno`; `offsets` sorted ascending.
@@ -369,6 +396,7 @@ pub struct TidStoreIter<'t, S: RtStore = LocalStore> {
     iter: radixtree::TreeIter<'t, BlocktableEntry, S>,
 }
 
+#[derive(Clone, Copy)]
 pub struct TidStoreIterResult<'t> {
     pub blkno: BlockNumber,
     internal_page: NonNull<BlocktableEntry>,

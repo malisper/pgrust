@@ -17,7 +17,7 @@ use condition_variable::{
     ConditionVariable, ConditionVariableBroadcast, ConditionVariableCancelSleep,
     ConditionVariablePrepareToSleep, ConditionVariableSleep,
 };
-use elog::{elog, ereport, errno};
+use elog::{elog, ereport, errno, PCT_M};
 use init_small::globals as g;
 use lwlock::{LWLock, LWLockAcquire, LWLockPadded, LWLockRelease, LW_EXCLUSIVE, LW_SHARED};
 use types_core::{
@@ -239,13 +239,27 @@ fn initial_slot() -> ReplicationSlot {
     }
 }
 
+// sizeof(ReplicationSlot) in C 18.6 on LP64 (slot.h); ReplicationSlotCtlData
+// is the bare slot array (offsetof(replication_slots) == 0).
+const C_SIZEOF_REPLICATION_SLOT: usize = 288;
+
 pub fn ReplicationSlotsShmemSize() -> usize {
     let n = walsender_config::max_replication_slots();
-    if n == 0 {
+    if n <= 0 {
         0
     } else {
-        n as usize * size_of::<ReplicationSlot>()
+        n as usize * C_SIZEOF_REPLICATION_SLOT
     }
+}
+
+// slot.c:211 ShmemInitStruct("ReplicationSlot Ctl", ReplicationSlotsShmemSize()):
+// the ShmemIndex row pg_shmem_allocations lists. The slot bodies themselves
+// stay in the boxed array (Rust-sized); the C-sized arena carries the name.
+fn register_shmem_ctl() -> PgResult<()> {
+    if shmem_seams::shmem_init_struct::is_installed() {
+        shmem_seams::shmem_init_struct::call("ReplicationSlot Ctl", ReplicationSlotsShmemSize())?;
+    }
+    Ok(())
 }
 
 pub fn ReplicationSlotsShmemInit() {
@@ -253,6 +267,7 @@ pub fn ReplicationSlotsShmemInit() {
     if n == 0 {
         return;
     }
+    let _ = register_shmem_ctl();
     let slots: Box<[ReplicationSlot]> = (0..n).map(|_| initial_slot()).collect();
     let len = slots.len();
     let ptr = Box::into_raw(slots) as *mut ReplicationSlot;
@@ -337,8 +352,6 @@ pub fn ReplicationSlotCreate(
     failover: bool,
     synced: bool,
 ) -> PgResult<()> {
-    assert!(MyReplicationSlot().is_none());
-
     ReplicationSlotValidateName(name, ERROR)?;
 
     if failover {
@@ -495,8 +508,6 @@ pub fn ReplicationSlotName(index: i32) -> PgResult<Option<NameData>> {
 
 pub fn ReplicationSlotAcquire(name: &str, nowait: bool, error_if_invalid: bool) -> PgResult<()> {
     loop {
-        assert!(MyReplicationSlot().is_none());
-
         lw(control_lock(), LW_SHARED)?;
         let s = SearchNamedReplicationSlot(name, false)?;
         // SAFETY: ReplicationSlot field serialized by ReplicationSlotControlLock / the slot spinlock mutex
@@ -674,8 +685,6 @@ fn walsender_slot_log_message(acquired: bool, is_logical: bool, slotname: &str) 
 }
 
 pub fn ReplicationSlotCleanup(synced_only: bool) -> PgResult<()> {
-    assert!(MyReplicationSlot().is_none());
-
     // No slot array (test harnesses / slot-less boots): nothing to clean.
     if REPLICATION_SLOT_CTL.get().is_none() {
         return Ok(());
@@ -707,8 +716,6 @@ pub fn ReplicationSlotCleanup(synced_only: bool) -> PgResult<()> {
 }
 
 pub fn ReplicationSlotDrop(name: &str, nowait: bool) -> PgResult<()> {
-    assert!(MyReplicationSlot().is_none());
-
     ReplicationSlotAcquire(name, nowait, false)?;
 
     // SAFETY: ReplicationSlot field serialized by ReplicationSlotControlLock / the slot spinlock mutex
@@ -728,7 +735,6 @@ pub fn ReplicationSlotAlter(
     failover: Option<bool>,
     two_phase: Option<bool>,
 ) -> PgResult<()> {
-    assert!(MyReplicationSlot().is_none());
     assert!(failover.is_some() || two_phase.is_some());
 
     ReplicationSlotAcquire(name, false, true)?;
@@ -831,7 +837,7 @@ fn ReplicationSlotDropPtr(slot: &'static ReplicationSlot) -> PgResult<()> {
         ereport(if fail_softly { WARNING } else { ERROR })
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not rename file \"{path}\" to \"{tmppath}\": %m"))
+            .errmsg(format!("could not rename file \"{path}\" to \"{tmppath}\": {PCT_M}"))
             .finish(loc("ReplicationSlotDropPtr"))?;
     }
 
@@ -1520,8 +1526,8 @@ pub fn InvalidateObsoleteReplicationSlots(
     if walsender_config::max_replication_slots() == 0 {
         return Ok(invalidated);
     }
-    let oldest_lsn =
-        transam_xlog::XLogSegNoOffsetToRecPtr(oldest_segno, 0, transam_xlog::wal_segment_size());
+    // WR L4b: past the segment start when the checkpoint cuts spool entries inside the segment.
+    let oldest_lsn = transam_xlog::wal_removed_horizon(oldest_segno);
 
     'restart: loop {
         lw(control_lock(), LW_SHARED)?;
@@ -1611,7 +1617,7 @@ pub fn StartupReplicationSlots() -> PgResult<()> {
             return ereport(ERROR)
                 .with_saved_errno(e.raw_os_error().unwrap_or(0))
                 .errcode_for_file_access()
-                .errmsg(format!("could not open directory \"{PG_REPLSLOT_DIR}\": %m"))
+                .errmsg(format!("could not open directory \"{PG_REPLSLOT_DIR}\": {PCT_M}"))
                 .finish(loc("StartupReplicationSlots"));
         }
     };
@@ -1624,7 +1630,7 @@ pub fn StartupReplicationSlots() -> PgResult<()> {
                 return ereport(ERROR)
                     .with_saved_errno(e.raw_os_error().unwrap_or(0))
                     .errcode_for_file_access()
-                    .errmsg(format!("could not read directory \"{PG_REPLSLOT_DIR}\": %m"))
+                    .errmsg(format!("could not read directory \"{PG_REPLSLOT_DIR}\": {PCT_M}"))
                     .finish(loc("StartupReplicationSlots"));
             }
         };
@@ -1674,7 +1680,7 @@ fn CreateSlotOnDisk(slot: &'static ReplicationSlot) -> PgResult<()> {
         return ereport(ERROR)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not create directory \"{tmppath}\": %m"))
+            .errmsg(format!("could not create directory \"{tmppath}\": {PCT_M}"))
             .finish(loc("CreateSlotOnDisk"));
     }
     fd::fsync_fname(&tmppath, true)?;
@@ -1687,7 +1693,7 @@ fn CreateSlotOnDisk(slot: &'static ReplicationSlot) -> PgResult<()> {
         return ereport(ERROR)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not rename file \"{tmppath}\" to \"{path}\": %m"))
+            .errmsg(format!("could not rename file \"{tmppath}\" to \"{path}\": {PCT_M}"))
             .finish(loc("CreateSlotOnDisk"));
     }
 
@@ -1722,7 +1728,7 @@ fn SaveSlotToPath(slot: &'static ReplicationSlot, dir: &str, elevel: ErrorLevel)
         ereport(elevel)
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not create file \"{tmppath}\": %m"))
+            .errmsg(format!("could not create file \"{tmppath}\": {PCT_M}"))
             .finish(loc("SaveSlotToPath"))?;
         return Ok(());
     }
@@ -1746,7 +1752,7 @@ fn SaveSlotToPath(slot: &'static ReplicationSlot, dir: &str, elevel: ErrorLevel)
         ereport(elevel)
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not write to file \"{tmppath}\": %m"))
+            .errmsg(format!("could not write to file \"{tmppath}\": {PCT_M}"))
             .finish(loc("SaveSlotToPath"))?;
         return Ok(());
     }
@@ -1763,7 +1769,7 @@ fn SaveSlotToPath(slot: &'static ReplicationSlot, dir: &str, elevel: ErrorLevel)
         ereport(elevel)
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not fsync file \"{tmppath}\": %m"))
+            .errmsg(format!("could not fsync file \"{tmppath}\": {PCT_M}"))
             .finish(loc("SaveSlotToPath"))?;
         return Ok(());
     }
@@ -1776,7 +1782,7 @@ fn SaveSlotToPath(slot: &'static ReplicationSlot, dir: &str, elevel: ErrorLevel)
         ereport(elevel)
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not close file \"{tmppath}\": %m"))
+            .errmsg(format!("could not close file \"{tmppath}\": {PCT_M}"))
             .finish(loc("SaveSlotToPath"))?;
         return Ok(());
     }
@@ -1788,7 +1794,7 @@ fn SaveSlotToPath(slot: &'static ReplicationSlot, dir: &str, elevel: ErrorLevel)
         ereport(elevel)
             .with_saved_errno(save_errno)
             .errcode_for_file_access()
-            .errmsg(format!("could not rename file \"{tmppath}\" to \"{path}\": %m"))
+            .errmsg(format!("could not rename file \"{tmppath}\" to \"{path}\": {PCT_M}"))
             .finish(loc("SaveSlotToPath"))?;
         return Ok(());
     }
@@ -1828,7 +1834,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
         return ereport(PANIC)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not remove file \"{tmppath}\": %m"))
+            .errmsg(format!("could not remove file \"{tmppath}\": {PCT_M}"))
             .finish(loc("RestoreSlotFromDisk"));
     }
 
@@ -1841,7 +1847,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
         return ereport(PANIC)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not open file \"{path}\": %m"))
+            .errmsg(format!("could not open file \"{path}\": {PCT_M}"))
             .finish(loc("RestoreSlotFromDisk"));
     }
 
@@ -1852,7 +1858,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
         return ereport(PANIC)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not fsync file \"{path}\": %m"))
+            .errmsg(format!("could not fsync file \"{path}\": {PCT_M}"))
             .finish(loc("RestoreSlotFromDisk"));
     }
     waitevent_seams::pgstat_report_wait_end::call();
@@ -1872,7 +1878,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
             return ereport(PANIC)
                 .with_saved_errno(errno::current_errno())
                 .errcode_for_file_access()
-                .errmsg(format!("could not read file \"{path}\": %m"))
+                .errmsg(format!("could not read file \"{path}\": {PCT_M}"))
                 .finish(loc("RestoreSlotFromDisk"));
         }
         return ereport(PANIC)
@@ -1925,7 +1931,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
             return ereport(PANIC)
                 .with_saved_errno(errno::current_errno())
                 .errcode_for_file_access()
-                .errmsg(format!("could not read file \"{path}\": %m"))
+                .errmsg(format!("could not read file \"{path}\": {PCT_M}"))
                 .finish(loc("RestoreSlotFromDisk"));
         }
         return ereport(PANIC)
@@ -1940,7 +1946,7 @@ fn RestoreSlotFromDisk(name: &str) -> PgResult<()> {
         return ereport(PANIC)
             .with_saved_errno(errno::current_errno())
             .errcode_for_file_access()
-            .errmsg(format!("could not close file \"{path}\": %m"))
+            .errmsg(format!("could not close file \"{path}\": {PCT_M}"))
             .finish(loc("RestoreSlotFromDisk"));
     }
 
@@ -2345,11 +2351,15 @@ pub fn init_seams() {
     slot_seams::replication_slots_drop_db_slots::set(ReplicationSlotsDropDBSlots);
     slot_seams::startup_replication_slots::set(StartupReplicationSlots);
     slot_seams::check_point_replication_slots::set(CheckPointReplicationSlots);
-    slot_seams::named_replication_slot_info::set(|name, need_lock| {
-        Ok(match SearchNamedReplicationSlot(name, need_lock)? {
+    slot_seams::with_named_replication_slot_info::set(|name, body| {
+        lw(control_lock(), LW_SHARED)?;
+        let (index, is_logical) = match SearchNamedReplicationSlot(name, false)? {
             Some(s) => (ReplicationSlotIndex(s), SlotIsLogical(s)),
             None => (-1, false),
-        })
+        };
+        let r = body(index, is_logical);
+        LWLockRelease(control_lock())?;
+        r
     });
     slot_seams::replication_slot_name::set(|index| {
         Ok(ReplicationSlotName(index)?.map(|n| {

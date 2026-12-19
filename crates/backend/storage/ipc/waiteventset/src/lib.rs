@@ -122,10 +122,7 @@ pub fn InitializeWaitEventSupport() -> PgResult<()> {
     #[cfg(not(target_family = "wasm"))]
     {
         if let Err(errno) = waiter::ensure_wake_pipe() {
-            return Err(Box::new(PgError::new(
-                FATAL,
-                format!("waiter wake pipe creation failed: errno {errno}"),
-            )));
+            return Err(wake_pipe_failure(errno));
         }
         fd::ReserveExternalFD()?;
         fd::ReserveExternalFD()?;
@@ -137,6 +134,18 @@ pub fn InitializeWaitEventSupport() -> PgResult<()> {
         POSTMASTER_WAKER.store(waiter::current_handle().as_u64(), Ordering::Release);
     }
     Ok(())
+}
+
+// C's InitializeWaitEventSupport failure text for the platform's wakeup
+// primitive (signalfd on Linux, the self-pipe elsewhere).
+#[cfg(not(target_family = "wasm"))]
+fn wake_pipe_failure(errno: i32) -> Box<PgError> {
+    let msg = if cfg!(target_os = "linux") {
+        "signalfd() failed".to_string()
+    } else {
+        format!("pipe() failed: {}", elog::errno::strerror(errno))
+    };
+    Box::new(PgError::new(FATAL, msg))
 }
 
 /// Pooled-thread reuse boundary (wretain warm claim): reissue this thread's
@@ -173,7 +182,7 @@ pub fn CreateWaitEventSet(nevents: i32) -> PgResult<WaitEventSetHandle> {
     let data = WaitEventSetData {
         nevents: 0,
         nevents_space: nevents,
-        events: Vec::with_capacity(nevents.max(0) as usize),
+        events: ::mcx::std_vec_with_capacity("storage", nevents.max(0) as usize)?,
         latch: None,
         latch_pos: 0,
         backend,
@@ -413,6 +422,7 @@ fn wait_loop(
 
     while returned_events == 0 {
         let mut fd_parked = false;
+        let mut poll_once = false;
         if let Some(l) = latch {
             if !l.is_set() {
                 // Dekker arm: publish the wake route first, then
@@ -446,9 +456,7 @@ fn wait_loop(
                 // pipe registered in this set. A notification that already
                 // landed (wake-before-park) degrades the block to a poll.
                 fd_parked = waiter::begin_fd_park();
-                if !fd_parked {
-                    cur_timeout = 0;
-                }
+                poll_once = !fd_parked;
             }
         }
 
@@ -460,7 +468,9 @@ fn wait_loop(
         // wake costs at most one cadence period — the untimed-park law,
         // extended to the fd-park mode. Latch-free waits are exempt (their
         // events are kernel-delivered; no wake can be lost).
-        let mut block_timeout = cur_timeout;
+        // waiteventset.c:1139: cur_timeout stays the caller's (-1 = forever)
+        // across laps; only THIS lap degrades to a poll.
+        let mut block_timeout = if poll_once { 0 } else { cur_timeout };
         if fd_parked {
             let cadence = waiter::recheck_cadence_ms();
             if cadence > 0 && (block_timeout < 0 || block_timeout > cadence) {
@@ -468,6 +478,12 @@ fn wait_loop(
             }
         }
 
+        #[cfg(test)]
+        tests::note_kernel_block();
+        // D4781 (`fold_on_park`): the thread may sleep here (a backend's wait for its client, the postmaster's loop)
+        if block_timeout != 0 {
+            memledger::park_fold();
+        }
         let rc = backend::wait_block(
             set,
             latch,

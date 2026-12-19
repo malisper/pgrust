@@ -32,6 +32,7 @@ transam_xlog = { path = "../transam_xlog" }
 xlogrecovery_seams = { path = "../xlogrecovery_seams" }
 ps_status_seams = { path = "../../../utils/misc/ps_status_seams" }
 rmgr = { path = "../rmgr" }
+pgrc_wal = { path = "../../pgrcolumnar/pgrc_wal" }
 stringinfo = { path = "../../../../_support/types/stringinfo" }
 varsup = { path = "../varsup" }
 pmsignal = { path = "../../../storage/ipc/pmsignal" }
@@ -173,7 +174,7 @@ nbtree_xlog = { path = "../../nbtree/nbtree_xlog" }
 pruneheap = { path = "../../heap/pruneheap" }
 arrayfuncs = { path = "../../../utils/adt/arrayfuncs" }
 execindexing = { path = "../../../executor/execindexing" }
-# GL-FLUSHSIM-1 (tests/sim_flushsim.rs): the multi-session commit-path
+# regression (tests/sim_flushsim.rs): the multi-session commit-path
 # trajectory sim needs the REAL park/wake stack (the crash-sweep rig stubs
 # it — correct single-threaded, wrong for concurrent committers).
 pg_sema = { path = "../../../port/pg_sema" }

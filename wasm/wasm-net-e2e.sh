@@ -20,7 +20,7 @@
 # USER env) applies verbatim.
 set -u
 
-REPO="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+REPO="$(cd "$(dirname "$0")/.." && pwd)"  # the public workspace root (git toplevel is the monorepo)
 PGINSTALL="${PGINSTALL:-}"
 for cand in "$PGINSTALL" /tmp/pgrust_pginstall/bin /opt/homebrew/bin; do
     [ -n "$cand" ] && [ -x "$cand/initdb" ] && PGBIN="$cand" && break
@@ -89,7 +89,7 @@ python3 "$REPO/wasm/pgwire_stdio_driver.py" \
 echo "=== wasm --stdio-wire session (wasmtime) ==="
 python3 "$REPO/wasm/pgwire_stdio_driver.py" \
     --sql "$WORK/wire.sql" --stderr "$WORK/wasm.err" -- \
-    wasmtime run -W exceptions=y,max-wasm-stack=16777216 \
+    wasmtime run -W exceptions=y,max-wasm-stack=16777216 --preload env="$REPO/wasm/gravity-jit-stub.wat" \
     --dir "$WORK::/work" \
     --env USER=postgres \
     --env PGRUST_TZDIR=/work/share/timezone \

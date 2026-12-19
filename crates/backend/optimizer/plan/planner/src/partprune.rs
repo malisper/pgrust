@@ -200,7 +200,8 @@ fn get_matching_partitions_planner<'mcx>(
     let strategy = ps.strategy as u8;
     let partnatts = ps.partnatts as i32;
     let num_steps = steps.len();
-    let mut results: Vec<Option<PruneStepResult<'mcx>>> = Vec::new();
+    let mut results: Vec<Option<PruneStepResult<'mcx>>> =
+        mcx::std_vec_with_capacity("planner", num_steps)?;
     results.resize_with(num_steps, || None);
     for step in steps.iter() {
         match step.node_tag() {
@@ -247,7 +248,7 @@ fn perform_pruning_base_step_planner<'mcx>(
 ) -> PgResult<PruneStepResult<'mcx>> {
     debug_assert_eq!(opstep.exprs.len(), opstep.cmpfns.len());
     let mut values = [datum::Datum::null(); PARTITION_MAX_KEYS];
-    let mut supfuncs: Vec<types_fmgr::FmgrInfo> = Vec::with_capacity(partnatts as usize);
+    let mut supfuncs: Vec<types_fmgr::FmgrInfo> = ::mcx::std_vec_with_capacity("optimizer", partnatts as usize)?;
     let mut nvalues = 0i32;
     let mut it = opstep.exprs.iter().zip(opstep.cmpfns.iter());
     for keyno in 0..partnatts {
@@ -438,13 +439,13 @@ fn gen_partprune_steps_internal<'mcx>(
                         let last = argsteps.nth(argsteps.len() - 1);
                         arg_stepids.lappend(mcx, step_id_of(last))?;
                     } else {
-                        let sid = gen_prune_step_combine(
+                        let step = gen_prune_step_combine(
                             run,
                             ctx,
                             IntList::nil(),
                             types_nodes::plannodes::PARTPRUNE_COMBINE_UNION,
                         )?;
-                        arg_stepids.lappend(mcx, sid)?;
+                        arg_stepids.lappend(mcx, step_id_of(step))?;
                     }
                 }
                 if all_args_contradictory {
@@ -452,13 +453,13 @@ fn gen_partprune_steps_internal<'mcx>(
                     return Ok(NodeList::nil());
                 }
                 if !arg_stepids.is_nil() {
-                    let sid = gen_prune_step_combine(
+                    let step = gen_prune_step_combine(
                         run,
                         ctx,
                         arg_stepids,
                         types_nodes::plannodes::PARTPRUNE_COMBINE_UNION,
                     )?;
-                    result.lappend(mcx, step_node(ctx, sid))?;
+                    result.lappend(mcx, step)?;
                 }
                 continue;
             } else if be.boolop == BoolExprType::AND_EXPR {
@@ -538,7 +539,7 @@ fn gen_partprune_steps_internal<'mcx>(
             || (ctx.strategy == PARTITION_STRATEGY_HASH
                 && nullkeys.num_members() == ctx.partnatts as i32))
     {
-        let sid = gen_prune_step_op(
+        let step = gen_prune_step_op(
             run,
             ctx,
             InvalidStrategy,
@@ -547,14 +548,14 @@ fn gen_partprune_steps_internal<'mcx>(
             OidList::nil(),
             nullkeys,
         )?;
-        result.lappend(mcx, step_node(ctx, sid))?;
+        result.lappend(mcx, step)?;
     } else if generate_opsteps {
         let opsteps = gen_prune_steps_from_opexps(run, ctx, &mut keyclauses, &nullkeys)?;
         for s in opsteps.iter() {
             result.lappend(mcx, s)?;
         }
     } else if notnullkeys.num_members() == ctx.partnatts as i32 {
-        let sid = gen_prune_step_op(
+        let step = gen_prune_step_op(
             run,
             ctx,
             InvalidStrategy,
@@ -563,7 +564,7 @@ fn gen_partprune_steps_internal<'mcx>(
             OidList::nil(),
             Bitmapset::empty(),
         )?;
-        result.lappend(mcx, step_node(ctx, sid))?;
+        result.lappend(mcx, step)?;
     }
 
     if result.len() > 1 {
@@ -571,13 +572,13 @@ fn gen_partprune_steps_internal<'mcx>(
         for s in result.iter() {
             step_ids.lappend(mcx, step_id_of(s))?;
         }
-        let sid = gen_prune_step_combine(
+        let step = gen_prune_step_combine(
             run,
             ctx,
             step_ids,
             types_nodes::plannodes::PARTPRUNE_COMBINE_INTERSECT,
         )?;
-        result.lappend(mcx, step_node(ctx, sid))?;
+        result.lappend(mcx, step)?;
     }
 
     Ok(result)
@@ -593,15 +594,6 @@ fn step_id_of(step: Node<'_>) -> i32 {
     }
 }
 
-fn step_node<'mcx>(ctx: &GenCtx<'mcx>, step_id: i32) -> Node<'mcx> {
-    for s in ctx.steps.iter() {
-        if step_id_of(s) == step_id {
-            return s;
-        }
-    }
-    panic!("pruning step {step_id} not in context");
-}
-
 fn gen_prune_step_op<'mcx>(
     run: &mut PlannerRun<'mcx>,
     ctx: &mut GenCtx<'mcx>,
@@ -610,7 +602,7 @@ fn gen_prune_step_op<'mcx>(
     exprs: NodeList<'mcx>,
     cmpfns: OidList<'mcx>,
     nullkeys: Bitmapset<'mcx>,
-) -> PgResult<i32> {
+) -> PgResult<Node<'mcx>> {
     let mcx = run.mcx;
     let mut op = Node::build::<types_nodes::plannodes::PartitionPruneStepOp>(mcx)?;
     op.step_id = ctx.next_step_id;
@@ -620,9 +612,9 @@ fn gen_prune_step_op<'mcx>(
     op.exprs = exprs;
     op.cmpfns = cmpfns;
     op.nullkeys = nullkeys;
-    let id = op.step_id;
-    ctx.steps.lappend(mcx, op.seal())?;
-    Ok(id)
+    let step = op.seal();
+    ctx.steps.lappend(mcx, step)?;
+    Ok(step)
 }
 
 fn gen_prune_step_combine<'mcx>(
@@ -630,16 +622,16 @@ fn gen_prune_step_combine<'mcx>(
     ctx: &mut GenCtx<'mcx>,
     source_stepids: IntList<'mcx>,
     combine_op: u32,
-) -> PgResult<i32> {
+) -> PgResult<Node<'mcx>> {
     let mcx = run.mcx;
     let mut c = Node::build::<types_nodes::plannodes::PartitionPruneStepCombine>(mcx)?;
     c.step_id = ctx.next_step_id;
     ctx.next_step_id += 1;
     c.combineOp = combine_op;
     c.source_stepids = source_stepids;
-    let id = c.step_id;
-    ctx.steps.lappend(mcx, c.seal())?;
-    Ok(id)
+    let step = c.seal();
+    ctx.steps.lappend(mcx, step)?;
+    Ok(step)
 }
 
 // gen_prune_steps_from_opexps (partprune.c).
@@ -851,7 +843,7 @@ fn get_steps_using_prefix<'mcx>(
     debug_assert!(step_nullkeys.is_empty() || ctx.strategy == PARTITION_STRATEGY_HASH);
     let mcx = run.mcx;
     if prefix.is_empty() {
-        let sid = gen_prune_step_op(
+        let step = gen_prune_step_op(
             run,
             ctx,
             step_opstrategy,
@@ -860,7 +852,7 @@ fn get_steps_using_prefix<'mcx>(
             OidList::make1(mcx, step_lastcmpfn)?,
             step_nullkeys,
         )?;
-        return NodeList::make1(mcx, step_node(ctx, sid));
+        return NodeList::make1(mcx, step);
     }
     get_steps_using_prefix_recurse(
         run,
@@ -948,7 +940,7 @@ fn get_steps_using_prefix_recurse<'mcx>(
             exprs.lappend(mcx, step_lastexpr)?;
             cmpfns.lappend(mcx, pc.cmpfn)?;
             cmpfns.lappend(mcx, step_lastcmpfn)?;
-            let sid = gen_prune_step_op(
+            let step = gen_prune_step_op(
                 run,
                 ctx,
                 step_opstrategy,
@@ -957,7 +949,7 @@ fn get_steps_using_prefix_recurse<'mcx>(
                 cmpfns,
                 step_nullkeys.clone_in(mcx)?,
             )?;
-            result.lappend(mcx, step_node(ctx, sid))?;
+            result.lappend(mcx, step)?;
         }
     }
     Ok(result)
@@ -1308,7 +1300,7 @@ fn match_clause_to_partition_key<'mcx>(
             return Ok(PartClauseMatchStatus::Unsupported);
         }
 
-        let mut elem_clauses: Vec<Node<'mcx>> = Vec::with_capacity(elem_exprs.len());
+        let mut elem_clauses: Vec<Node<'mcx>> = ::mcx::std_vec_with_capacity("optimizer", elem_exprs.len())?;
         for elem in elem_exprs {
             let mut op = Node::build::<types_nodes::primnodes::OpExpr>(mcx)?;
             op.opno = saop_op;
@@ -1481,7 +1473,7 @@ pub(crate) fn make_partition_pruneinfo<'mcx>(
     let mcx = run.mcx;
     let rel_array_size = run.root.simple_rel_array.len();
     let mut allpartrelids: Vec<Bitmapset<'mcx>> = Vec::new();
-    let mut relid_subplan_map = vec![0i32; rel_array_size];
+    let mut relid_subplan_map = ::mcx::std_vec_from_elem("optimizer", 0i32, rel_array_size)?;
 
     for (i, &sp) in subpaths.iter().enumerate() {
         let pathrel = run.root.path(sp).base().parent;
@@ -1590,11 +1582,11 @@ fn make_partitionedrel_pruneinfo<'mcx>(
 ) -> PgResult<NodeList<'mcx>> {
     let mcx = run.mcx;
     let rel_array_size = run.root.simple_rel_array.len();
-    let mut relid_subpart_map = vec![0i32; rel_array_size];
+    let mut relid_subpart_map = ::mcx::std_vec_from_elem("optimizer", 0i32, rel_array_size)?;
     let mut pinfolist = NodeList::nil();
     let mut doruntimeprune = false;
     let mut targetpart: Option<RelId> = None;
-    let mut prunequal_tr: Vec<Node<'mcx>> = prunequal.to_vec();
+    let mut prunequal_tr: Vec<Node<'mcx>> = ::mcx::std_vec_from_slice("optimizer", &prunequal)?;
 
     let mut i = 1;
     let mut rti = partrelids.next_member(-1);
@@ -1618,7 +1610,7 @@ fn make_partitionedrel_pruneinfo<'mcx>(
                 let relids =
                     crate::relnode::relids_copy(mcx, &run.root.rel(subpart).relids);
                 let appinfos = crate::inherit::find_appinfos_by_relids(run, &relids)?;
-                let mut translated = Vec::with_capacity(prunequal_tr.len());
+                let mut translated = ::mcx::std_vec_with_capacity("optimizer", prunequal_tr.len())?;
                 for q in prunequal_tr {
                     translated.push(crate::inherit::adjust_appendrel_attrs_multi(
                         run, q, &appinfos,
@@ -1642,7 +1634,7 @@ fn make_partitionedrel_pruneinfo<'mcx>(
                 let appinfo = run.root.append_rel_array[relid]
                     .clone()
                     .expect("child rel has an AppendRelInfo");
-                let mut translated = Vec::with_capacity(quals.len());
+                let mut translated = ::mcx::std_vec_with_capacity("optimizer", quals.len())?;
                 for q in quals {
                     translated.push(crate::inherit::adjust_appendrel_attrs(run, q, &appinfo)?);
                 }

@@ -179,6 +179,7 @@ fn install_seams() {
         sinval_seams::send_shared_invalid_messages::set(|_| Ok(()));
         guc_tables::vars::wal_log_hints
             .install(guc_tables::GucVarAccessors { get: || false, set: |_| {} });
+        ::read_stream::testing::install_resident_reads();
     });
     let mut g = FAKE.lock().unwrap_or_else(|e| e.into_inner());
     *g = Some(Fake { entries: Vec::new(), pins: Vec::new(), locks: Vec::new(), wal: Vec::new() });
@@ -261,7 +262,7 @@ fn test_relation<'mcx>(mcx: Mcx<'mcx>) -> RelationData<'mcx> {
         pgstat_enabled: Cell::new(false),
         pgstat_link: core::cell::Cell::new((0, core::ptr::null_mut())),
         rd_amcache: Default::default(),
-        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(),
+        rd_amcache_hash: Default::default(), rd_amcache_gin: Default::default(), rd_amcache_spgist: Default::default(), rd_amcache_bloom: Default::default(),
         rd_support: ::mcx::PgVec::new_in(mcx),
         rd_supportinfo: Default::default(),
         rd_opcoptions: Default::default(),
@@ -278,6 +279,7 @@ fn vacrel<'a, 'mcx>(rel: &'a RelationData<'mcx>, mcx: Mcx<'mcx>) -> LVRelState<'
         indrels: ::mcx::PgVec::new_in(mcx),
         indstats: ::mcx::PgVec::new_in(mcx),
         nindexes: 1,
+        keep_items: false,
         bstrategy: None,
         aggressive: false,
         verbose: false,
@@ -297,6 +299,7 @@ fn vacrel<'a, 'mcx>(rel: &'a RelationData<'mcx>, mcx: Mcx<'mcx>) -> LVRelState<'
         vistest: GlobalVisStateHandle::new(0),
         skippedallvis: false,
         coverage_hole: false,
+        unmerged_lpdead: (0, 0),
         rel_pages: 1,
         removed_pages: 0,
         folds: {
@@ -319,6 +322,7 @@ fn vacrel<'a, 'mcx>(rel: &'a RelationData<'mcx>, mcx: Mcx<'mcx>) -> LVRelState<'
         eager_scanned_pages: 0,
         next_eager_scan_region_start: InvalidBlockNumber,
         eager_scan_remaining_successes: 0,
+        eager_scan_orig_success_limit: 0,
         eager_scan_max_fails_per_region: 0,
         eager_scan_remaining_fails: 0,
         // C heap_vacuum_rel snapshots the names for the error-context
@@ -352,6 +356,7 @@ fn with_scan_parts<R>(
         vistest: *vistest,
         aggressive: *aggressive,
         nindexes: *nindexes,
+        mark_unused_now: crate::mark_unused_now(*nindexes, false),
     };
     let mut sink = |blkno: BlockNumber, offsets: &[OffsetNumber]| {
         dead_items_add(dead_items.as_mut().unwrap(), dead_items_info, blkno, offsets)
@@ -454,6 +459,12 @@ fn noprune_page(block: BlockNumber) -> Buffer {
 // Share-lock scan of a page with one live (xmin 500 < FreezeLimit), one
 // LP_DEAD, one recently-dead, and one dead-but-unprunable tuple: counters,
 // dead_items, the relfrozenxid ratchet, and hastup all match C.
+#[test]
+fn dead_tid_snapshot_is_not_capped_at_max_alloc_size() {
+    assert_eq!(dead_tids_snapshot_bytes(200_000_000).unwrap(), 1_200_000_000);
+    assert!(dead_tids_snapshot_bytes(usize::MAX / 4).is_err());
+}
+
 #[test]
 fn lazy_scan_noprune_counts_and_collects() {
     let _s = serial();
@@ -930,8 +941,8 @@ fn bypass_threshold_truncates_like_c() {
 // --- audit-18.6 remediation batch b008: critical-section witnesses ---
 
 /// Makes the harness's WAL seams fail for the test's duration and leaves the
-/// critical-section counter clean afterwards (an escaped Err deliberately
-/// leaves the section open, as C's ereport promotion would have PANICked).
+/// critical-section counter clean afterwards (belt and braces: the
+/// CritSection guard already restores it while the PANIC unwinds).
 struct FailingWal;
 impl FailingWal {
     fn arm() -> Self {
@@ -949,9 +960,9 @@ impl Drop for FailingWal {
 // vacuumlazy.c:2872-2915 lazy_vacuum_heap_page: the LP_DEAD -> LP_UNUSED
 // rewrite, the line-pointer truncation, MarkBufferDirty and the
 // PRUNE_VACUUM_CLEANUP record are one START/END_CRIT_SECTION bracket, so a
-// failure while logging escapes with CritSectionCount > 0 (the elog boundary
-// promotes it to PANIC; miscadmin.h) instead of unwinding as a plain ERROR
-// over a dirty, unlogged page
+// failure while logging is promoted to PANIC at the bracket's edge
+// (elog::CritSection::run; miscadmin.h) instead of unwinding as a plain
+// ERROR over a dirty, unlogged page
 // (a186-candidate-fp-heap-vacuumlazy-p2-a11bd96b5e063ce5abeb-1).
 #[test]
 fn lazy_vacuum_heap_page_wal_failure_escapes_inside_critical_section() {
@@ -980,18 +991,19 @@ fn lazy_vacuum_heap_page_wal_failure_escapes_inside_critical_section() {
     let mut vr = vacrel(&rel, mcx);
     assert_eq!(init_small::globals::CritSectionCount(), 0);
     let vmb = VmBuffer::new();
-    let err = {
+    let result = {
         let _wal = FailingWal::arm();
-        let err = lazy_vacuum_heap_page(&mut vr, 0, heap_buf, &[1, 2], &vmb)
-            .expect_err("the failing WAL insert must escape");
-        assert_eq!(
-            init_small::globals::CritSectionCount(),
-            1,
-            "the WAL failure must escape while the critical section is still open"
-        );
-        err
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lazy_vacuum_heap_page(&mut vr, 0, heap_buf, &[1, 2], &vmb)
+        }))
     };
-    assert_eq!(err.message, "simulated XLogInsert failure");
+    assert!(
+        result
+            .expect_err("the failing WAL insert must PANIC inside the critical section")
+            .is::<::types_error::PanicExitThread>(),
+        "C's in-crit-section promotion: PANIC (abort class), not a recoverable Err"
+    );
+    assert_eq!(init_small::globals::CritSectionCount(), 0, "the guard unwound cleanly");
     // The page had already been rewritten when the WAL insert failed — the
     // state C refuses to leave behind without a PANIC.
     // SAFETY: test page, live.
@@ -1039,16 +1051,18 @@ fn lazy_vacuum_heap_rel_error_carries_vacuum_heap_context() {
     }
     vr.folds.counters.lpdead_items = 2;
 
-    let err = {
+    // The WAL failure fires inside lazy_vacuum_heap_page's critical section,
+    // so it PANICs (CritSection::run) rather than returning; the phase-III
+    // CONTEXT line is on the emitted PANIC report, the same errcontext C's
+    // vacuum_error_callback would add to the PANIC.
+    let result = {
         let _wal = FailingWal::arm();
-        lazy_vacuum_heap_rel(&mut vr).expect_err("the failing WAL insert must escape")
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lazy_vacuum_heap_rel(&mut vr)))
     };
-    assert_eq!(err.message, "simulated XLogInsert failure");
-    assert_eq!(
-        err.context(),
-        Some("while vacuuming block 0 of relation \"public.t\""),
-        "vacuum_error_callback's VACUUM_ERRCB_PHASE_VACUUM_HEAP line (vacuumlazy.c:3807)"
-    );
+    assert!(result
+        .expect_err("the failing WAL insert must PANIC inside the critical section")
+        .is::<::types_error::PanicExitThread>());
+    assert_eq!(init_small::globals::CritSectionCount(), 0);
 }
 
 // vacuumlazy.c:1890-1914 lazy_scan_new_or_empty: marking an empty page
@@ -1078,20 +1092,66 @@ fn lazy_scan_new_or_empty_wal_failure_escapes_inside_critical_section() {
     let mut vr = vacrel(&rel, mcx);
     assert_eq!(init_small::globals::CritSectionCount(), 0);
     let vmb = VmBuffer::new();
-    let err = {
+    let result = {
         let _wal = FailingWal::arm();
-        let err = with_scan_parts(&mut vr, |env, folds, _sink| {
-            lazy_scan_new_or_empty(env, folds, buf, 0, page, false, &vmb)
-        })
-        .expect_err("the failing log_newpage_buffer must escape");
-        assert_eq!(
-            init_small::globals::CritSectionCount(),
-            1,
-            "the WAL failure must escape while the critical section is still open"
-        );
-        err
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_scan_parts(&mut vr, |env, folds, _sink| {
+                lazy_scan_new_or_empty(env, folds, buf, 0, page, false, &vmb)
+            })
+        }))
     };
-    assert_eq!(err.message, "simulated log_newpage failure");
+    assert!(result
+        .expect_err("the failing log_newpage_buffer must PANIC inside the critical section")
+        .is::<::types_error::PanicExitThread>());
+    assert_eq!(init_small::globals::CritSectionCount(), 0, "the guard unwound cleanly");
     bufmgr_seams::lock_buffer::call(buf, BUFFER_LOCK_UNLOCK).unwrap();
     bufmgr_seams::release_buffer::call(buf).unwrap();
+}
+
+#[test]
+fn a_pgrc_segment_heap_is_never_truncated() {
+    let ctx = MemoryContext::new("t");
+    let mcx = ctx.mcx();
+    let named = |name: &str, ns: ::types_core::Oid, persistence: u8, kind: u8| {
+        let mut rel = test_relation(mcx);
+        rel.rd_rel.relname.namestrcpy(name);
+        rel.rd_rel.relnamespace = ns;
+        rel.rd_rel.relpersistence = persistence;
+        rel.rd_rel.relkind = kind;
+        rel
+    };
+    let (toast, perm, temp, r) = (::types_core::catalog::PG_TOAST_NAMESPACE, ::types_core::RELPERSISTENCE_PERMANENT, ::types_core::catalog::RELPERSISTENCE_TEMP, RELKIND_RELATION);
+    let on = VacOptValue::Enabled;
+    assert!(!crate::truncate_allowed(on, &named("pgrc_seg_16384_0", toast, perm, r), "pg_toast"));
+    assert!(!crate::truncate_allowed(on, &named("pgrc_seg_16384_3", 16_999, temp, r), "pg_toast_temp_3"), "a temp parent's segment");
+    let not = [
+        ("an ordinary toast table", named("pg_toast_16384", toast, perm, r), "pg_toast"),
+        ("the tombstone heap", named("pgrc_tomb_16384", toast, perm, r), "pg_toast"),
+        ("a user table named pgrc_seg_x in public", named("pgrc_seg_x", 2200, perm, r), "public"),
+        ("a user table named like a segment in public", named("pgrc_seg_16384_0", 2200, perm, r), "public"),
+        ("a temp user table named pgrc_seg_x", named("pgrc_seg_x", 16_998, temp, r), "pg_temp_3"),
+        ("an ordinary temp toast table", named("pg_toast_16999", 16_999, temp, r), "pg_toast_temp_3"),
+        ("not a heap", named("pgrc_seg_16384_0", toast, perm, b't'), "pg_toast"),
+    ];
+    for (why, rel, ns) in &not {
+        assert!(crate::truncate_allowed(on, rel, ns), "{why}");
+        assert!(!crate::truncate_allowed(VacOptValue::Disabled, rel, ns), "{why}: TRUNCATE false still wins");
+    }
+}
+
+#[test]
+fn a_pgrc_segment_heap_never_marks_items_unused() {
+    assert!(!crate::mark_unused_now(0, true), "a segment heap: no one-pass pruning");
+    assert!(!crate::mark_unused_now(1, true));
+    assert!(crate::mark_unused_now(0, false) && !crate::mark_unused_now(1, false), "heap's one-pass rule unchanged");
+}
+
+#[test]
+fn helper_error_rethrown_by_the_leader_keeps_one_scan_context() {
+    let err = VacErrInfo::new("public".into(), "t".into());
+    update_vacuum_error_info(&err, VacErrPhase::ScanHeap, 7, InvalidOffsetNumber);
+    let mut e = Box::new(PgError::new(::types_error::ERROR, "boom"));
+    e.add_context_line("while scanning block 3 of relation \"public.t\"");
+    let e = err.attach_err(morsels::leader_rethrow(&err, e));
+    assert_eq!(e.context(), Some("while scanning block 3 of relation \"public.t\""));
 }

@@ -99,6 +99,9 @@ pub enum SortComparator {
 pub struct ShimCmp {
     pub fn_addr: PGFunction,
     pub fn_oid: Oid,
+    // Identifies this setup's FmgrInfo carrier (C: one SortShimExtra per
+    // SortSupport), so keys sharing a proc never share fn_extra.
+    pub slot: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -156,24 +159,15 @@ pub fn apply_cmp(cmp: SortComparator, x: Datum, y: Datum) -> i32 {
             })
         },
         SortComparator::NameC => {
-            // SAFETY: name datums point at live 64-byte NameData blocks.
-            let (a, b) = unsafe {
-                (
-                    &*(x.as_usize() as *const [u8; 64]),
-                    &*(y.as_usize() as *const [u8; 64]),
-                )
-            };
+            // SAFETY: name datums are live NameData blocks or, for btree
+            // name_ops index keys, NUL-terminated cstrings.
+            let (a, b) = unsafe { (name_datum_bytes(x), name_datum_bytes(y)) };
             namefastcmp_c(a, b)
         }
         SortComparator::NameLocale(locale) => {
             // SAFETY: as NameC.
-            let (a, b) = unsafe {
-                (
-                    &*(x.as_usize() as *const [u8; 64]),
-                    &*(y.as_usize() as *const [u8; 64]),
-                )
-            };
-            varstrfastcmp_locale(name_cstr(a), name_cstr(b), locale, false)
+            let (a, b) = unsafe { (name_datum_bytes(x), name_datum_bytes(y)) };
+            varstrfastcmp_locale(a, b, locale, false)
         }
         // SAFETY: as TextC.
         SortComparator::TextLocale(locale) => unsafe {
@@ -240,33 +234,71 @@ pub fn apply_cmp(cmp: SortComparator, x: Datum, y: Datum) -> i32 {
     }
 }
 
-fn name_cstr(n: &[u8; 64]) -> &[u8] {
-    let len = n.iter().position(|&b| b == 0).unwrap_or(64);
-    &n[..len]
+/// A name datum's bytes before its NUL (at most NAMEDATALEN). Index builds
+/// sort btree name_ops keys, which are stored as cstring (opckeytype), so the
+/// datum may end at its NUL: read byte by byte and stop there, as C's strncmp.
+///
+/// # Safety
+/// `d` points at memory readable through its first NUL or 64 bytes, whichever
+/// comes first, and live for `'a`.
+unsafe fn name_datum_bytes<'a>(d: Datum) -> &'a [u8] {
+    let p = d.as_usize() as *const u8;
+    let mut len = 0;
+    // SAFETY: bytes up to and including the first NUL are readable (caller).
+    while len < 64 && unsafe { p.add(len).read() } != 0 {
+        len += 1;
+    }
+    // SAFETY: the first `len` bytes were just read.
+    unsafe { core::slice::from_raw_parts(p, len) }
 }
 
-// C namefastcmp_c: strncmp(NameStr, NameStr, NAMEDATALEN).
+// C namefastcmp_c: strncmp(NameStr, NameStr, NAMEDATALEN), over the bytes
+// before each NUL (the shorter name's NUL compares as 0).
 #[inline]
-fn namefastcmp_c(a: &[u8; 64], b: &[u8; 64]) -> i32 {
-    for i in 0..64 {
+fn namefastcmp_c(a: &[u8], b: &[u8]) -> i32 {
+    let n = a.len().min(b.len());
+    for i in 0..n {
         let (x, y) = (a[i], b[i]);
         if x != y {
             return if x < y { -1 } else { 1 };
         }
-        if x == 0 {
-            return 0;
-        }
     }
-    0
+    match (a.len() > n, b.len() > n) {
+        (true, false) => 1,
+        (false, true) => -1,
+        _ => 0,
+    }
 }
 
 std::thread_local! {
+    // Retained std buffers: this mcx-less comparator shares backend scratch.
+    static COLL_BUFFERS: core::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        const { core::cell::RefCell::new((Vec::new(), Vec::new())) };
+
     // ManuallyDrop: fn_extra Drop reaches other TLS registries, whose
     // destruction order at thread exit is unspecified — a panic in a TLS
     // dtor aborts the process. Leaks with the backend, like C's exit free.
     static SHIM_FLINFO: core::cell::RefCell<
-        core::mem::ManuallyDrop<Option<(Oid, ::types_fmgr::FmgrInfo)>>,
-    > = const { core::cell::RefCell::new(core::mem::ManuallyDrop::new(None)) };
+        core::mem::ManuallyDrop<Vec<(u32, Oid, ::types_fmgr::FmgrInfo)>>,
+    > = const { core::cell::RefCell::new(core::mem::ManuallyDrop::new(Vec::new())) };
+    static SHIM_NEXT_SLOT: core::cell::Cell<u32> = const { core::cell::Cell::new(1) };
+}
+
+// Live carriers kept per backend; an evicted one is re-resolved fresh (an
+// empty fn_extra re-memoizes), so the bound only costs a refill.
+const SHIM_CARRIERS: usize = 16;
+
+fn shim_carrier_put(entry: (u32, Oid, ::types_fmgr::FmgrInfo)) {
+    SHIM_FLINFO.with(|c| {
+        let mut v = c.borrow_mut();
+        if let Some(i) = v.iter().position(|e| e.0 == entry.0) {
+            v.remove(i);
+        }
+        if v.len() >= SHIM_CARRIERS {
+            v.remove(0);
+        }
+        v.push(entry);
+    });
 }
 
 // Refresh the per-thread shim flinfo carrier with the FmgrInfo resolved at
@@ -277,11 +309,14 @@ std::thread_local! {
 // takes effect; without this the backend-lifetime carrier would serve the
 // stale resolution across the change. Called from the Shim-producing arms of
 // comparator_for_* (the FinishSortSupportFunction-equivalent setup points).
-fn install_shim_flinfo(fn_oid: Oid, flinfo: ::types_fmgr::FmgrInfo) {
-    // Same normal-execution assignment shim_cmp performs: the replaced Option
-    // (if any) drops here, not at thread exit — that final drop is what the
-    // ManuallyDrop wrapper on SHIM_FLINFO suppresses.
-    SHIM_FLINFO.with(|c| **c.borrow_mut() = Some((fn_oid, flinfo)));
+fn install_shim_flinfo(fn_oid: Oid, flinfo: ::types_fmgr::FmgrInfo) -> u32 {
+    let slot = SHIM_NEXT_SLOT.with(|n| {
+        let s = n.get();
+        n.set(s.wrapping_add(1).max(1));
+        s
+    });
+    shim_carrier_put((slot, fn_oid, flinfo));
+    slot
 }
 
 // TLS carrier = C's ssup_cxt-lived flinfo (record_cmp memoizes in fn_extra);
@@ -293,14 +328,19 @@ fn install_shim_flinfo(fn_oid: Oid, flinfo: ::types_fmgr::FmgrInfo) {
 // same cell (C: each sort's ssup_cxt holds its own flinfo).
 #[inline(never)]
 fn shim_cmp(shim: ShimCmp, x: Datum, y: Datum, collation: Oid, mcx: Mcx<'_>) -> i32 {
-    let taken = SHIM_FLINFO.with(|c| core::mem::take(&mut **c.borrow_mut()));
+    let taken = SHIM_FLINFO.with(|c| {
+        let mut v = c.borrow_mut();
+        v.iter()
+            .rposition(|e| e.0 == shim.slot && e.1 == shim.fn_oid)
+            .map(|i| v.remove(i))
+    });
     let call = match taken {
-        Some(e) if e.0 == shim.fn_oid => Ok(e),
-        _ => ::fmgr_seams::fmgr_info::call(shim.fn_oid).map(|fl| (shim.fn_oid, fl)),
+        Some(e) => Ok(e),
+        None => ::fmgr_seams::fmgr_info::call(shim.fn_oid).map(|fl| (shim.slot, shim.fn_oid, fl)),
     }
     .and_then(|mut entry| {
-        let r = ::types_fmgr::function_call2_coll_in(&mut entry.1, collation, mcx, x, y);
-        SHIM_FLINFO.with(|c| **c.borrow_mut() = Some(entry));
+        let r = ::types_fmgr::function_call2_coll_in(&mut entry.2, collation, mcx, x, y);
+        shim_carrier_put(entry);
         r
     });
     match call {
@@ -327,17 +367,29 @@ pub fn apply_cmp_in(cmp: SortComparator, x: Datum, y: Datum, collation: Oid, mcx
 }
 
 // varstrfastcmp_locale (varlena.c); the tie-break memcmp+len equals C's
-// strcmp (text carries no NULs).
-fn varstrfastcmp_locale(a1: &[u8], a2: &[u8], locale: &pg_locale::PgLocale, bpchar: bool) -> i32 {
+// strcmp (text carries no NULs; a char_bpchar NUL is cut like C's
+// NUL-terminated buf1/buf2 at varlena.c:2306,2320).
+pub(crate) fn varstrfastcmp_locale(
+    a1: &[u8],
+    a2: &[u8],
+    locale: &pg_locale::PgLocale,
+    bpchar: bool,
+) -> i32 {
     if a1.len() == a2.len() && a1 == a2 {
         return 0;
     }
     let (a1, a2) = if bpchar {
-        (bpchartruelen(a1), bpchartruelen(a2))
+        (nul_truncate(bpchartruelen(a1)), nul_truncate(bpchartruelen(a2)))
     } else {
         (a1, a2)
     };
-    let result = match locale.pg_strncoll(a1, a2) {
+    let compared = COLL_BUFFERS.with(|cell| {
+        let mut buffers = cell.borrow_mut();
+        fill_coll_buffer(&mut buffers.0, a1)?;
+        fill_coll_buffer(&mut buffers.1, a2)?;
+        locale.pg_strcoll(&buffers.0, &buffers.1)
+    });
+    let result = match compared {
         Ok(r) => r,
         // As shim_cmp: the comparator sits under infallible qsort plumbing;
         // C's ereport(ERROR) out of strncoll_icu (pg_locale_icu.c:489,
@@ -349,6 +401,28 @@ fn varstrfastcmp_locale(a1: &[u8], a2: &[u8], locale: &pg_locale::PgLocale, bpch
         return varlena::varstrfastcmp_c(a1, a2);
     }
     result
+}
+
+pub(crate) fn coll_buffer_size(len: usize) -> types_error::PgResult<usize> {
+    let size = len.saturating_add(1);
+    mcx::check_alloc_size(size)?;
+    Ok(size)
+}
+
+fn fill_coll_buffer(buf: &mut Vec<u8>, value: &[u8]) -> types_error::PgResult<()> {
+    let size = coll_buffer_size(value.len())?;
+    buf.clear();
+    mcx::std_vec_reserve("tuplesort collation", buf, size)?;
+    buf.extend_from_slice(value);
+    buf.push(0);
+    Ok(())
+}
+
+fn nul_truncate(s: &[u8]) -> &[u8] {
+    match s.iter().position(|&b| b == 0) {
+        Some(i) => &s[..i],
+        None => s,
+    }
 }
 
 fn bpchartruelen(s: &[u8]) -> &[u8] {
@@ -378,7 +452,7 @@ pub(crate) unsafe fn with_varlena_payload<R>(d: Datum, f: impl FnOnce(&[u8]) -> 
 /// `p` heads a live external or inline-compressed varlena image.
 #[cold]
 unsafe fn detoast_payload<R>(p: *const u8, f: impl FnOnce(&[u8]) -> R) -> R {
-    let scratch = ::mcx::MemoryContext::new_bump("varstr cmp detoast");
+    let scratch = ::mcx::MemoryContext::new_wholesale("varstr cmp detoast");
     let raw = core::slice::from_raw_parts(p, ::types_tuple::varatt::varsize_any(p));
     let img = ::detoast_seams::detoast_attr::call(scratch.mcx(), raw)
         // Infallible qsort plumbing above; a detoast failure is C's
@@ -511,6 +585,9 @@ pub enum AbbrevKind {
     Uuid,
     Network,
     Numeric,
+    /// gist_bbox_zorder_abbrev_convert (gistproc.c): the low corner's
+    /// z-order; the abbrev key tells -0 from +0 where the full compare ties.
+    GistPointZorder,
 }
 
 /// Armed abbreviation: the key's `comparator` becomes `Unsigned` over
@@ -582,7 +659,7 @@ pub fn prepare_sort_support_abbrev(
     ))
 }
 
-fn abbrev_arm_for(comparator: SortComparator) -> Option<AbbrevArm> {
+pub(crate) fn abbrev_arm_for(comparator: SortComparator) -> Option<AbbrevArm> {
     let kind = match comparator {
         SortComparator::TextC => AbbrevKind::VarStrC,
         SortComparator::BpcharC => AbbrevKind::BpcharC,
@@ -595,6 +672,7 @@ fn abbrev_arm_for(comparator: SortComparator) -> Option<AbbrevArm> {
         SortComparator::Uuid => AbbrevKind::Uuid,
         SortComparator::Network => AbbrevKind::Network,
         SortComparator::Numeric => AbbrevKind::Numeric,
+        SortComparator::GistPointZorder => AbbrevKind::GistPointZorder,
         _ => return None,
     };
     Some(AbbrevArm { kind, full_comparator: comparator })
@@ -636,11 +714,29 @@ fn canonical_sortsupport_proc(proc_oid: Oid) -> PgResult<Oid> {
     if ::fmgr_seams::internal_builtin_oid::is_installed() {
         if let Some(builtin) = ::fmgr_seams::internal_builtin_oid::call(proc_oid)? {
             if is_builtin_sortsupport(builtin) {
+                apply_alias_proconfig(proc_oid)?;
                 return Ok(builtin);
             }
         }
     }
     Ok(0)
+}
+
+// fmgr_info routes an alias carrying proconfig through fmgr_security_definer
+// (fmgr.c:724), so its SET clauses run (and can fail) around the call.
+fn apply_alias_proconfig(proc_oid: Oid) -> PgResult<()> {
+    if !::syscache_seams::lookup_pg_proc_secdef::is_installed() {
+        return Ok(());
+    }
+    let Some(row) = ::syscache_seams::lookup_pg_proc_secdef::call(proc_oid)? else {
+        return Ok(());
+    };
+    let Some(cfg) = row.proconfig else {
+        return Ok(());
+    };
+    let save_nestlevel = ::guc_seams::new_guc_nest_level::call();
+    ::guc_seams::process_guc_array_secdef::call(&cfg)?;
+    ::guc_seams::at_eoxact_guc::call(true, save_nestlevel)
 }
 
 /// The MJExamineQuals (nodeMergejoin.c) comparator resolve: BTSORTSUPPORT_PROC
@@ -664,8 +760,9 @@ pub fn comparator_for_opfamily(
         F_BTFLOAT4SORTSUPPORT => SortComparator::Float32,
         F_BTFLOAT8SORTSUPPORT => SortComparator::Float64,
         F_BTINT2SORTSUPPORT => SortComparator::Int16,
-        // btoidfastcmp: unsigned; the zero-extended datum word compares exact.
-        F_BTOIDSORTSUPPORT => SortComparator::Unsigned,
+        // btoidfastcmp truncates to Oid: datum words reach here both
+        // sign-extended (tuple deform) and zero-extended (oidin).
+        F_BTOIDSORTSUPPORT => SortComparator::Uint32,
         F_BTINT8SORTSUPPORT | F_TIMESTAMP_SORTSUPPORT => SortComparator::SignedI64,
         F_BTTEXTSORTSUPPORT | F_BPCHAR_SORTSUPPORT => {
             varstr_comparator(sort_support_function == F_BPCHAR_SORTSUPPORT, collation)?
@@ -700,8 +797,8 @@ pub fn comparator_for_opfamily(
                 let flinfo = ::fmgr_seams::fmgr_info::call(sort_function)?;
                 let fn_addr = flinfo.fn_addr();
                 // Fresh per-setup resolution, as C fmgr_info_cxt's per shim.
-                install_shim_flinfo(sort_function, flinfo);
-                SortComparator::Shim(ShimCmp { fn_addr, fn_oid: sort_function })
+                let slot = install_shim_flinfo(sort_function, flinfo);
+                SortComparator::Shim(ShimCmp { fn_addr, fn_oid: sort_function, slot })
             }
         }
         // Invariant tripwire: the constant set at ssup.rs:10-33 is complete
@@ -734,14 +831,18 @@ pub fn comparator_for_gist_index_col(opfamily: Oid, opcintype: Oid) -> PgResult<
         opcintype,
         GIST_SORTSUPPORT_PROC_NUM,
     )?;
+    let ssup_proc = match ::fmgr_seams::internal_builtin_oid::is_installed() {
+        true => ::fmgr_seams::internal_builtin_oid::call(ssup_proc)?.unwrap_or(ssup_proc),
+        false => ssup_proc,
+    };
     match ssup_proc {
         F_GIST_POINT_SORTSUPPORT => Ok(SortComparator::GistPointZorder),
         F_RANGE_SORTSUPPORT => {
             let flinfo = ::fmgr_seams::fmgr_info::call(F_RANGE_CMP)?;
             let fn_addr = flinfo.fn_addr();
             // Fresh per-setup resolution, as C fmgr_info_cxt's per shim.
-            install_shim_flinfo(F_RANGE_CMP, flinfo);
-            Ok(SortComparator::Shim(ShimCmp { fn_addr, fn_oid: F_RANGE_CMP }))
+            let slot = install_shim_flinfo(F_RANGE_CMP, flinfo);
+            Ok(SortComparator::Shim(ShimCmp { fn_addr, fn_oid: F_RANGE_CMP, slot }))
         }
         // C: PrepareSortSupportFromGistIndexRel's elog(ERROR) (sortsupport.c).
         0 => Err(Box::new(PgError::error(format!(
@@ -766,6 +867,9 @@ pub fn comparator_for_gist_index_col(opfamily: Oid, opcintype: Oid) -> PgResult<
                 Datum::from_usize(&mut shim as *mut ::types_gist::GistSortSupportShim as usize),
             );
             flinfo.invoke(&mut frame)?;
+            if frame.isnull {
+                return Err(Box::new(PgError::error(format!("function {other} returned NULL"))));
+            }
             match shim.comparator {
                 Some(cmp) => Ok(SortComparator::GistOpclass(cmp)),
                 None => panic!("gist sortsupport proc {other} installed no comparator"),
@@ -856,8 +960,8 @@ pub fn comparator_for_index_col(
                 let flinfo = ::fmgr_seams::fmgr_info::call(sort_function)?;
                 let fn_addr = flinfo.fn_addr();
                 // Fresh per-setup resolution, as C fmgr_info_cxt's per shim.
-                install_shim_flinfo(sort_function, flinfo);
-                SortComparator::Shim(ShimCmp { fn_addr, fn_oid: sort_function })
+                let slot = install_shim_flinfo(sort_function, flinfo);
+                SortComparator::Shim(ShimCmp { fn_addr, fn_oid: sort_function, slot })
             }
         }
         // Invariant tripwire: the constant set at ssup.rs:10-33 is complete
@@ -897,8 +1001,57 @@ mod name_ssup_tests {
         zebra[..5].copy_from_slice(b"Zebra");
         let mut apple = [0u8; 64];
         apple[..5].copy_from_slice(b"apple");
-        assert!(namefastcmp_c(&zebra, &apple) < 0);
-        assert_eq!(name_cstr(&zebra), b"Zebra");
+        // SAFETY: NUL-terminated 64-byte blocks on the stack.
+        let (z, a) = unsafe {
+            (
+                name_datum_bytes(Datum::from_usize(zebra.as_ptr() as usize)),
+                name_datum_bytes(Datum::from_usize(apple.as_ptr() as usize)),
+            )
+        };
+        assert!(namefastcmp_c(z, a) < 0);
+        assert_eq!(z, b"Zebra");
+        assert!(namefastcmp_c(b"abc", b"abcd") < 0);
+        assert!(namefastcmp_c(b"abcd", b"abc") > 0);
+        assert_eq!(namefastcmp_c(b"abc", b"abc"), 0);
+    }
+
+    // #2722: an index build sorts btree name_ops keys, stored as cstring
+    // (opckeytype); the comparator reads one through its NUL and no further.
+    // The key sits right before a PROT_NONE page.
+    #[cfg(unix)]
+    #[test]
+    fn namec_reads_cstring_keys_only_through_their_nul() {
+        // SAFETY: sysconf is always callable.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // SAFETY: fresh private anonymous mapping of two pages; the second is
+        // made inaccessible, the first holds the key in its last bytes.
+        let at = unsafe {
+            let base = libc::mmap(
+                core::ptr::null_mut(),
+                2 * page,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let base = base.cast::<u8>();
+            assert_eq!(libc::mprotect(base.add(page).cast(), page, libc::PROT_NONE), 0);
+            let key = b"abs_27457\0";
+            let at = base.add(page - key.len());
+            core::ptr::copy_nonoverlapping(key.as_ptr(), at, key.len());
+            at
+        };
+        let mut full = [0u8; 64];
+        full[..9].copy_from_slice(b"abs_27457");
+        let key = Datum::from_usize(at as usize);
+        let other = Datum::from_usize(full.as_ptr() as usize);
+        assert_eq!(apply_cmp(SortComparator::NameC, key, other), 0);
+        assert_eq!(apply_cmp(SortComparator::NameC, other, key), 0);
+        full[4] = b'3';
+        assert!(apply_cmp(SortComparator::NameC, key, other) < 0);
+        // SAFETY: the mapping made above; nothing refers to it any more.
+        unsafe { libc::munmap(at.sub(page - 10).cast(), 2 * page) };
     }
 }
 

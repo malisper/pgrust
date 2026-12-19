@@ -52,6 +52,9 @@
 //!   model needs it; recorded choice per contract §2.3).
 //! - L6 loom `mpsc` has `channel` only → `sync_channel` absent under loom
 //!   (composite when a model needs it).
+//! - L7 loom `Condvar::wait_timeout` is `wait` (0.7.2 hard-codes
+//!   `WaitTimeoutResult(false)`) → the timeout arm of `Semaphore::acquire_timeout`
+//!   is unreachable under loom; a no-clock composite is a later increment.
 //!
 //! The scheduler seam: the sim arm calls [`sim::hooks`] (pinned in WS-SYNC's
 //! first commit; WS-CORE owns `src/sim/**` and implements the scheduler
@@ -204,7 +207,7 @@ impl Semaphore {
     /// `timeout` budget (no deadline arithmetic — this compiles and models
     /// identically in all three pgsync worlds, where loom/sim time is not
     /// wall time). Callers use it as a deadlock-escape bound, not a timer:
-    /// the serial-lease safe-point admission (GL-SLEASE-2) re-tries on its
+    /// the serial-lease safe-point admission (regression) re-tries on its
     /// sweeper cadence.
     pub fn acquire_timeout(&self, timeout: core::time::Duration) -> bool {
         let mut g = lock(&self.permits);
@@ -286,7 +289,7 @@ pub struct ParkLot {
     epoch: atomic::AtomicU64,
     m: Mutex<()>,
     cv: Condvar,
-    /// GL-STMTTASK-2 wake elision (the Go nmspinning/wakep protocol): count
+    /// regression wake elision (the Go nmspinning/wakep protocol): count
     /// of workers in the SEARCH phase — woken (or between tasks) and about
     /// to re-scan for work, not yet parked. A publisher that observes a
     /// spinner may skip its notify entirely: the spinner's re-scan (or its
@@ -312,9 +315,13 @@ pub struct ParkLot {
     /// non-registered population), maintained under `m`. wake_all counts
     /// them into `unparks`.
     legacy_parked: atomic::AtomicUsize,
+    /// Lane wakelit arm (iv): registered parkers a wake TREE still owes a
+    /// wake (set by [`ParkLot::wake_tree`], drained two at a time by every
+    /// wakee's [`ParkLot::wake_tree_continue`]).
+    tree_pending: atomic::AtomicUsize,
 }
 
-/// One pool worker's directed-wake slot (GL-STMTTASK-2). Owned by the worker
+/// One pool worker's directed-wake slot (regression). Owned by the worker
 /// loop for the thread's lifetime; registered in the lot's LIFO idle stack
 /// for the duration of each park.
 pub struct WorkerParker {
@@ -379,6 +386,7 @@ impl ParkLot {
             idle: Mutex::new(IdleStack { stack: Vec::new(), wakes: 0 }),
             unparks: atomic::AtomicU64::new(0),
             legacy_parked: atomic::AtomicUsize::new(0),
+            tree_pending: atomic::AtomicUsize::new(0),
         }
     }
 
@@ -487,7 +495,7 @@ impl ParkLot {
     }
 
     // -----------------------------------------------------------------------
-    // GL-STMTTASK-2 — spinner-elided submission wakes + LIFO directed parks.
+    // regression — spinner-elided submission wakes + LIFO directed parks.
     // Only the pool worker loop uses park_worker/spin_*; publishers that
     // OPT IN to elision use wake_work. Every other caller keeps
     // park/wake_all byte-identically.
@@ -534,7 +542,7 @@ impl ParkLot {
         if spinning {
             self.spinners.fetch_sub(1, atomic::Ordering::SeqCst);
         }
-        // GL-SPINPARK-1: the StoreLoad hinge made EXPLICIT (survey rule 2 —
+        // regression: the StoreLoad hinge made EXPLICIT (survey rule 2 —
         // the Go wakep protocol's fence): decrement-then-recheck here pairs
         // with bump-then-read-spinners in wake_work; each side fences
         // between its write and its read so one of them always sees the
@@ -576,6 +584,37 @@ impl ParkLot {
     /// spinner elision: a live searcher covers the work by its own re-scan;
     /// otherwise wake exactly ONE idle worker (LIFO; 3-poll starvation
     /// cap).
+    /// [`ParkLot::wake_all`] bounded to `n` parkers: the epoch moves for everyone (a thread between its epoch capture and
+    /// its wait re-checks and never parks), but only `n` waiters leave the futex — a publish that `n` workers can take
+    /// (a width-capped task set) does not herd the whole pool through the lot's mutex.
+    pub fn wake_n(&self, n: usize) {
+        self.epoch.fetch_add(1, atomic::Ordering::SeqCst);
+        let g = lock(&self.m);
+        let legacy = self.legacy_parked.load(atomic::Ordering::SeqCst);
+        drop(g);
+        let from_cv = legacy.min(n);
+        if from_cv == legacy {
+            self.cv.notify_all();
+        } else {
+            for _ in 0..from_cv {
+                self.cv.notify_one();
+            }
+        }
+        let mut woken = 0usize;
+        if n > from_cv {
+            let mut idle = lock(&self.idle);
+            while woken < n - from_cv {
+                let Some(p) = idle.stack.pop() else { break };
+                p.woken.store(true, atomic::Ordering::SeqCst);
+                p.cv.notify_all();
+                woken += 1;
+            }
+        }
+        if from_cv + woken > 0 {
+            self.unparks.fetch_add((from_cv + woken) as u64, atomic::Ordering::SeqCst);
+        }
+    }
+
     pub fn wake_work(&self) {
         self.epoch.fetch_add(1, atomic::Ordering::SeqCst);
         // The publisher half of the StoreLoad hinge — pairs with
@@ -614,6 +653,74 @@ impl ParkLot {
         if legacy > 0 {
             self.cv.notify_all();
             self.unparks.fetch_add(legacy as u64, atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Lane wakelit arm (iv): the tree publish — bump the epoch (legacy
+    /// parkers keep their notify-all), then wake TWO registered parkers
+    /// and leave the rest as the tree's debt; each wakee pays two more
+    /// ([`ParkLot::wake_tree_continue`]) as its first act after waking.
+    pub fn wake_tree(&self) {
+        self.epoch.fetch_add(1, atomic::Ordering::SeqCst);
+        atomic::fence(atomic::Ordering::SeqCst);
+        let legacy = {
+            let g = lock(&self.m);
+            let n = self.legacy_parked.load(atomic::Ordering::SeqCst);
+            drop(g);
+            n
+        };
+        if legacy > 0 {
+            self.cv.notify_all();
+            self.unparks.fetch_add(legacy as u64, atomic::Ordering::SeqCst);
+        }
+        let mut g = lock(&self.idle);
+        let n = g.stack.len();
+        let k = n.min(2);
+        self.tree_pending.store(n - k, atomic::Ordering::SeqCst);
+        for _ in 0..k {
+            if let Some(p) = g.stack.pop() {
+                p.woken.store(true, atomic::Ordering::SeqCst);
+                p.cv.notify_all();
+            }
+        }
+        if k > 0 {
+            self.unparks.fetch_add(k as u64, atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Lane wakelit arm (iv): a wakee's share of the tree — claim up to two
+    /// of the outstanding wakes and perform them. Cheap when nothing is
+    /// owed (one load).
+    pub fn wake_tree_continue(&self) {
+        loop {
+            let owed = self.tree_pending.load(atomic::Ordering::SeqCst);
+            if owed == 0 {
+                return;
+            }
+            let take = owed.min(2);
+            if self
+                .tree_pending
+                .compare_exchange(owed, owed - take, atomic::Ordering::SeqCst, atomic::Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+            let mut g = lock(&self.idle);
+            let mut woke = 0u64;
+            for _ in 0..take {
+                match g.stack.pop() {
+                    Some(p) => {
+                        p.woken.store(true, atomic::Ordering::SeqCst);
+                        p.cv.notify_all();
+                        woke += 1;
+                    }
+                    None => break,
+                }
+            }
+            if woke > 0 {
+                self.unparks.fetch_add(woke, atomic::Ordering::SeqCst);
+            }
+            return;
         }
     }
 

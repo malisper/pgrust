@@ -60,6 +60,7 @@ pub mod clock;
 pub mod io;
 
 use sync::MutexGuard;
+use sync::atomic::Ordering::SeqCst;
 #[cfg(not(loom))]
 use sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(loom))]
@@ -142,10 +143,28 @@ enum Mode {
 pub struct SlotInner {
     token: u32,
     mode: Mode,
-    /// Wake self-pipe (read, write) ends; -1 = not created. Owned by the
-    /// slot, closed on retire.
-    wake_rfd: i32,
-    wake_wfd: i32,
+    /// Wake self-pipe (read, write) ends, each stored as fd + 1 (0 = not created: `wake_rfd()` / `wake_wfd()` read -1), so a
+    /// fresh slot is all zero and the global slab lands in .bss (D4511). Owned by the slot, closed on retire.
+    wake_rfd1: i32,
+    wake_wfd1: i32,
+}
+
+impl SlotInner {
+    /// The wake pipe's read end; -1 = not created.
+    fn wake_rfd(&self) -> i32 {
+        self.wake_rfd1.wrapping_sub(1)
+    }
+
+    /// The wake pipe's write end; -1 = not created.
+    fn wake_wfd(&self) -> i32 {
+        self.wake_wfd1.wrapping_sub(1)
+    }
+
+    /// Set both ends (-1 = none).
+    fn set_wake_fds(&mut self, rfd: i32, wfd: i32) {
+        self.wake_rfd1 = rfd.wrapping_add(1);
+        self.wake_wfd1 = wfd.wrapping_add(1);
+    }
 }
 
 /// One waiter's parking state. Production code reaches slots through the
@@ -154,6 +173,13 @@ pub struct SlotInner {
 pub struct Slot {
     inner: sync::Mutex<SlotInner>,
     cv: sync::Condvar,
+    // Lock-free mirrors for the async-signal wake route
+    // (`unpark_token_from_signal`): `token` and `wake_wfd` as last written
+    // under the mutex, plus the flag a lock-free wake leaves for the owner.
+    token_mirror: sync::atomic::AtomicU32,
+    /// `wake_wfd` + 1 (0 = none), as `SlotInner` stores it: `wake_wfd_mirror()` reads -1 for none.
+    wake_wfd_mirror1: sync::atomic::AtomicI32,
+    signal_wake: sync::atomic::AtomicBool,
 }
 
 impl Slot {
@@ -163,10 +189,13 @@ impl Slot {
             inner: sync::Mutex::new(SlotInner {
                 token: 0,
                 mode: Mode::Free,
-                wake_rfd: -1,
-                wake_wfd: -1,
+                wake_rfd1: 0,
+                wake_wfd1: 0,
             }),
             cv: sync::Condvar::new(),
+            token_mirror: sync::atomic::AtomicU32::new(0),
+            wake_wfd_mirror1: sync::atomic::AtomicI32::new(0),
+            signal_wake: sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -177,11 +206,23 @@ impl Slot {
             inner: sync::Mutex::new(SlotInner {
                 token: 0,
                 mode: Mode::Free,
-                wake_rfd: -1,
-                wake_wfd: -1,
+                wake_rfd1: 0,
+                wake_wfd1: 0,
             }),
             cv: sync::Condvar::new(),
+            token_mirror: sync::atomic::AtomicU32::new(0),
+            wake_wfd_mirror1: sync::atomic::AtomicI32::new(0),
+            signal_wake: sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The published wake write end for the lock-free signal route; -1 = none.
+    fn wake_wfd_mirror(&self) -> i32 {
+        self.wake_wfd_mirror1.load(SeqCst).wrapping_sub(1)
+    }
+
+    fn set_wake_wfd_mirror(&self, wfd: i32) {
+        self.wake_wfd_mirror1.store(wfd.wrapping_add(1), SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, SlotInner> {
@@ -203,6 +244,25 @@ impl Slot {
         self.cv.wait(guard).unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The token of the incarnation the CALLING thread owns, read without the slot mutex (D4484: `current_handle`
+    /// runs at every wait; the lock was a mutex round trip per client read).
+    ///
+    /// MEMORY ORDERING. `token` changes only in `retire_token` and `reissue_token`, each under the slot mutex and
+    /// each followed by `token_mirror.store(token, SeqCst)` before the guard drops. `issue_token` keeps the token, and
+    /// the constructors start both at 0, so `token_mirror` always holds the last token written. The writers are the
+    /// owner thread (`reissue_token`, the pooled-thread reuse boundary; `retire_token` from the owner's WaiterGuard)
+    /// or a thread that hands the slot on: a retire, then the slot index through SLOT_FREE's mutex, then the next
+    /// owner's `issue_token` under the slot mutex. The owner's own writes are sequenced before its read (coherence).
+    /// The previous owner's retire happens-before the new owner's first read through those two mutexes. So this
+    /// Acquire load returns exactly what the locked read returned, never an older token. A stale token would make
+    /// every unpark of the published handle Stale: a lost latch wake (cancel, timeout, terminate) until the 1 s
+    /// recheck. It cannot occur for an owner. The lock added no ordering the latch relies on: it published no
+    /// write (a read-only critical section), and the Dekker pair (`waker` store, `maybe_sleeping` SeqCst,
+    /// `is_set` recheck) is unchanged. Unparkers still validate the token under the mutex (`unpark_locked`).
+    pub fn owner_token(&self) -> u32 {
+        self.token_mirror.load(sync::atomic::Ordering::Acquire)
+    }
+
     // -- slot core: the protocol the loom models verify ---------------------
 
     /// Issue this slot to an owner: Free -> Idle; returns the token that
@@ -221,10 +281,14 @@ impl Slot {
         debug_assert!(g.mode != Mode::Free, "waiter slot retired twice");
         g.token = g.token.wrapping_add(1);
         g.mode = Mode::Free;
-        (
-            std::mem::replace(&mut g.wake_rfd, -1),
-            std::mem::replace(&mut g.wake_wfd, -1),
-        )
+        self.token_mirror.store(g.token, SeqCst);
+        // Unpublish the write end BEFORE the guard drops and the owner closes
+        // it: a signal-route write racing the close targets -1 (a no-op).
+        self.set_wake_wfd_mirror(-1);
+        self.signal_wake.store(false, SeqCst);
+        let fds = (g.wake_rfd(), g.wake_wfd());
+        g.set_wake_fds(-1, -1);
+        fds
     }
 
     /// Reissue in place (pooled-thread reuse boundary): outstanding handles
@@ -238,6 +302,8 @@ impl Slot {
         );
         g.token = g.token.wrapping_add(1);
         g.mode = Mode::Idle;
+        self.token_mirror.store(g.token, SeqCst);
+        self.signal_wake.store(false, SeqCst);
         g.token
     }
 
@@ -245,7 +311,42 @@ impl Slot {
     /// allocation-free; the slot mutex is uncontended and never held across
     /// blocking.
     pub fn unpark_token(&self, token: u32) -> Unparked {
-        let mut g = self.lock();
+        let g = self.lock();
+        self.unpark_locked(g, token)
+    }
+
+    /// `unpark_token` for ASYNC-SIGNAL context (the postmaster's sigaction
+    /// handlers: SIGHUP/SIGINT/SIGQUIT/SIGTERM/SIGUSR1 -> SetLatch). C's
+    /// SetLatch is handler-safe by construction (latch.c:290: atomics, then
+    /// `WakeupMyProc` = one self-pipe byte, waiteventset.c:2020/1904); the
+    /// blocking `unpark_token` is not — a signal landing while THIS thread
+    /// holds the slot mutex (`begin_fd_park`, `end_fd_park`, `issue_token`,
+    /// `ensure_wake_pipe`) would re-take it and self-deadlock. So: never
+    /// block. `try_lock` succeeding runs the ordinary transition; a held
+    /// mutex falls back to C's route exactly — leave the `signal_wake` flag
+    /// (consumed by `park_core`/`begin_fd_park`), write the wake byte through
+    /// the fd mirror (durable across a kernel block the owner is entering),
+    /// and notify the condvar (lock-free in every pgsync world). A condvar
+    /// park entered after the notify is bounded by the recheck cadence, the
+    /// same backstop every other lost wake has; the postmaster's ServerLoop
+    /// is an fd-park, where the byte makes the wake exact.
+    pub fn unpark_token_from_signal(&self, token: u32) -> Unparked {
+        if self.token_mirror.load(SeqCst) != token {
+            return Unparked::Stale;
+        }
+        if let Ok(g) = self.inner.try_lock() {
+            return self.unpark_locked(g, token);
+        }
+        self.signal_wake.store(true, SeqCst);
+        let wfd = self.wake_wfd_mirror();
+        if wfd >= 0 {
+            send_wake_byte(wfd);
+        }
+        self.cv.notify_all();
+        Unparked::Delivered
+    }
+
+    fn unpark_locked(&self, mut g: MutexGuard<'_, SlotInner>, token: u32) -> Unparked {
         if g.token != token || g.mode == Mode::Free {
             return Unparked::Stale;
         }
@@ -264,7 +365,7 @@ impl Slot {
             }
             Mode::ParkedFd => {
                 g.mode = Mode::Notified;
-                let wfd = g.wake_wfd;
+                let wfd = g.wake_wfd();
                 // Write the wake byte while STILL holding the slot mutex so the
                 // liveness/ownership check above and this fd use are atomic
                 // w.r.t. thread-exit close+recycle: `retire_token` (which takes
@@ -309,7 +410,7 @@ impl Slot {
             matches!(g.mode, Mode::Idle | Mode::Notified),
             "park while already parked"
         );
-        if g.mode == Mode::Notified {
+        if g.mode == Mode::Notified || self.signal_wake.swap(false, SeqCst) {
             g.mode = Mode::Idle;
             return ParkResult::Notified;
         }
@@ -335,13 +436,18 @@ impl Slot {
             }
             let (g2, _timed_out) = clk.wait(self, g, remaining);
             g = g2;
-            if g.mode == Mode::Notified {
+            if g.mode == Mode::Notified || self.signal_wake.swap(false, SeqCst) {
                 g.mode = Mode::Idle;
                 return ParkResult::Notified;
             }
             // Spurious condvar wake or timeout: re-evaluate the deadline.
         }
     }
+}
+
+// Consume a signal-route wake under the slot lock (the guard proves it).
+fn slot_signal_wake(_locked: &SlotInner, s: &Slot) -> bool {
+    s.signal_wake.swap(false, SeqCst)
 }
 
 fn send_wake_byte(write_fd: i32) {
@@ -375,9 +481,68 @@ mod global {
     static SLOTS: [Slot; WAITER_CAP] = [const { Slot::new() }; WAITER_CAP];
     static SLOT_FREE: sync::Mutex<Vec<usize>> = sync::Mutex::new(Vec::new());
     static SLOT_NEXT: sync::Mutex<usize> = sync::Mutex::new(0);
+    // Extension slab (WaiterSlabInit, the LocalLatchSlabInit pattern): a
+    // leaked boot allocation published once — len stored first, ptr
+    // Release-stored last; readers Acquire the ptr. Slots at or above
+    // WAITER_CAP index into it.
+    static SLOT_EXT: sync::atomic::AtomicPtr<Slot> =
+        sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    static SLOT_EXT_LEN: sync::atomic::AtomicUsize = sync::atomic::AtomicUsize::new(0);
+    static SLOT_EXT_INIT: sync::Mutex<()> = sync::Mutex::new(());
+
+    /// Size the waiter slab for `owners` concurrent waiters beyond the boot
+    /// slab: C's latch wait infrastructure is per-process (latch.c
+    /// InitializeLatchWaitSet), one per live postmaster child plus the
+    /// postmaster, with no cluster-wide cap short of MAX_BACKENDS, so the
+    /// thread model provisions that many at shared-memory init. A repeat
+    /// call keeps the first slab.
+    #[allow(non_snake_case)]
+    pub fn WaiterSlabInit(owners: usize) {
+        assert!(owners > 0, "WaiterSlabInit: owner count not initialized");
+        let _init = SLOT_EXT_INIT.lock().unwrap_or_else(|e| e.into_inner());
+        if !SLOT_EXT.load(Ordering::Acquire).is_null() {
+            return;
+        }
+        let slab: &'static mut [Slot] = (0..owners)
+            .map(|_| Slot::new())
+            .collect::<Vec<_>>()
+            .leak();
+        SLOT_EXT_LEN.store(slab.len(), Ordering::Relaxed);
+        SLOT_EXT.store(slab.as_mut_ptr(), Ordering::Release);
+    }
+
+    // (ptr, len) of the extension slab; (null, 0) before WaiterSlabInit.
+    #[inline]
+    fn slot_ext() -> (*mut Slot, usize) {
+        let ptr = SLOT_EXT.load(Ordering::Acquire);
+        if ptr.is_null() {
+            (ptr, 0)
+        } else {
+            (ptr, SLOT_EXT_LEN.load(Ordering::Relaxed))
+        }
+    }
+
+    /// Slots addressable right now: boot slab plus the configured extension.
+    #[inline]
+    pub(super) fn slot_cap() -> usize {
+        WAITER_CAP + slot_ext().1
+    }
 
     fn slot(idx: usize) -> &'static Slot {
-        &SLOTS[idx]
+        if idx < WAITER_CAP {
+            return &SLOTS[idx];
+        }
+        let (ext, ext_len) = slot_ext();
+        let ext_idx = idx - WAITER_CAP;
+        assert!(
+            ext_idx < ext_len,
+            "waiter slot {idx} beyond the slab ({WAITER_CAP} boot + {ext_len} configured)"
+        );
+        // SAFETY: a leaked `ext_len`-element slab, never freed or moved; the
+        // Acquire load of the ptr pairs with WaiterSlabInit's Release store,
+        // which follows the len store and the writes that initialized every
+        // element.
+        unsafe { &*ext.add(ext_idx) }
     }
 
     struct WaiterGuard {
@@ -411,7 +576,7 @@ mod global {
     // (every postmaster child, dead-end connections included) is set by
     // network peers, so exhaustion must be a refusable condition at
     // InitPostmasterChild, not an assert on the child thread.
-    fn try_allocate_slot() -> Option<usize> {
+    pub(super) fn try_allocate_slot() -> Option<usize> {
         let recycled = SLOT_FREE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -421,7 +586,7 @@ mod global {
             None => {
                 let mut next = SLOT_NEXT.lock().unwrap_or_else(|e| e.into_inner());
                 let idx = *next;
-                if idx >= WAITER_CAP {
+                if idx >= slot_cap() {
                     return None;
                 }
                 *next += 1;
@@ -434,6 +599,23 @@ mod global {
 
     fn allocate_slot() -> usize {
         try_allocate_slot().expect("waiter slot slab exhausted")
+    }
+
+    /// Return a slot taken with `try_allocate_slot` outside the thread-owned
+    /// path (test scaffolding: no WaiterGuard owns it).
+    #[cfg(test)]
+    pub(super) fn release_slot_for_test(idx: usize) {
+        let (rfd, wfd) = slot(idx).retire_token();
+        for fd in [rfd, wfd] {
+            if fd >= 0 {
+                // SAFETY: closing pipe fds this slot owned.
+                unsafe { libc::close(fd) };
+            }
+        }
+        SLOT_FREE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(idx);
     }
 
     /// This thread's waiter slot, created on first use.
@@ -462,7 +644,8 @@ mod global {
     /// re-check that precedes the park — the Dekker discipline of the latch.
     pub fn current_handle() -> WakerHandle {
         let idx = current_slot();
-        let token = slot(idx).lock().token;
+        // D4484: the owner's token without the slot mutex (`Slot::owner_token`'s ordering argument)
+        let token = slot(idx).owner_token();
         WakerHandle::new(idx, token)
     }
 
@@ -526,7 +709,7 @@ mod global {
     /// allocation-free.
     pub fn unpark(handle: WakerHandle) -> Unparked {
         let (idx, token) = handle.unpack();
-        if idx >= WAITER_CAP {
+        if idx >= slot_cap() {
             return Unparked::Stale;
         }
         if inject_drop_wake(idx) {
@@ -542,6 +725,66 @@ mod global {
         match WakerHandle::from_u64(word) {
             Some(h) => unpark(h),
             None => Unparked::Stale,
+        }
+    }
+
+    /// `unpark_word` for async-signal context: never blocks on the slot
+    /// mutex (`Slot::unpark_token_from_signal`). No fault injection — the
+    /// signal route is C's self-pipe byte, which the injector never modeled.
+    pub fn unpark_word_from_signal(word: u64) -> Unparked {
+        let Some(h) = WakerHandle::from_u64(word) else {
+            return Unparked::Stale;
+        };
+        let (idx, token) = h.unpack();
+        if idx >= slot_cap() {
+            return Unparked::Stale;
+        }
+        slot(idx).unpark_token_from_signal(token)
+    }
+
+    /// Test hook: hold the current thread's slot mutex — the window the
+    /// signal-route tests deliver into.
+    #[cfg(test)]
+    pub(super) fn lock_current_slot_for_test() -> MutexGuard<'static, SlotInner> {
+        slot(current_slot()).lock()
+    }
+
+    #[cfg(test)]
+    mod slab_tests {
+        use super::*;
+
+        /// D4511: the boot slab lies in .bss (an anonymous writable mapping: no file bytes), as every fresh slot is
+        /// all zero. Born red on trunk: the -1 wake fds of each slot kept the 320 KiB slab in .data.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn the_boot_slab_is_in_bss() {
+            let last = core::ptr::addr_of!(SLOTS[WAITER_CAP - 1]) as usize + core::mem::size_of::<Slot>() - 1;
+            let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+            let line = maps
+                .lines()
+                .find(|l| {
+                    let (a, z) = l.split(' ').next().unwrap().split_once('-').unwrap();
+                    (usize::from_str_radix(a, 16).unwrap()..usize::from_str_radix(z, 16).unwrap()).contains(&last)
+                })
+                .unwrap_or_else(|| panic!("no mapping holds {last:#x}"));
+            let f: Vec<&str> = line.split_whitespace().collect();
+            assert!(f[1].starts_with("rw") && (f.len() == 5 || f[5] == "[heap]"), "the waiter slab is mapped from the binary (.data), not .bss: {line}");
+        }
+
+        /// D4511: a slot no thread ever took reads "no wake pipe" (-1) on every route, and the fd + 1 codec keeps fd 0.
+        #[test]
+        fn a_fresh_slot_reads_no_wake_fds() {
+            let s = &SLOTS[WAITER_CAP - 1];
+            assert_eq!(s.wake_wfd_mirror(), -1);
+            {
+                let g = s.lock();
+                assert_eq!((g.wake_rfd(), g.wake_wfd()), (-1, -1));
+            }
+            let mut i = SlotInner { token: 0, mode: Mode::Free, wake_rfd1: 0, wake_wfd1: 0 };
+            for (r, w) in [(0, 1), (7, 8), (i32::MAX - 1, 3), (-1, -1)] {
+                i.set_wake_fds(r, w);
+                assert_eq!((i.wake_rfd(), i.wake_wfd()), (r, w));
+            }
         }
     }
 
@@ -610,8 +853,8 @@ mod global {
         let idx = try_current_slot().ok_or(libc::EAGAIN)?;
         let s = slot(idx);
         let mut g = s.lock();
-        if g.wake_rfd >= 0 {
-            return Ok(g.wake_rfd);
+        if g.wake_rfd() >= 0 {
+            return Ok(g.wake_rfd());
         }
         let mut pipefd = [0i32; 2];
         // SAFETY: pipe(2) into a 2-slot array.
@@ -634,15 +877,15 @@ mod global {
                 }
             }
         }
-        g.wake_rfd = pipefd[0];
-        g.wake_wfd = pipefd[1];
+        g.set_wake_fds(pipefd[0], pipefd[1]);
+        s.set_wake_wfd_mirror(pipefd[1]);
         Ok(pipefd[0])
     }
 
     /// This thread's wake-pipe read fd (must exist).
     pub fn wake_read_fd() -> i32 {
         let idx = current_slot();
-        let fd = slot(idx).lock().wake_rfd;
+        let fd = slot(idx).lock().wake_rfd();
         assert!(fd >= 0, "waiter wake pipe not created (ensure_wake_pipe)");
         fd
     }
@@ -652,16 +895,20 @@ mod global {
     /// poll its event set with a zero timeout instead of blocking.
     pub fn begin_fd_park() -> bool {
         let idx = current_slot();
-        let mut g = slot(idx).lock();
+        let s = slot(idx);
+        let mut g = s.lock();
         // wasm32: no wake pipe can exist (no pipe(2)); "parked" is pure mode
         // bookkeeping — the wasm wait backend blocks on time alone.
         #[cfg(not(target_family = "wasm"))]
-        debug_assert!(g.wake_wfd >= 0, "fd-park without a wake pipe");
+        debug_assert!(g.wake_wfd() >= 0, "fd-park without a wake pipe");
         match g.mode {
             Mode::Notified => {
                 g.mode = Mode::Idle;
                 false
             }
+            // A signal-route wake that found the mutex held is a latched
+            // notification too (see `unpark_token_from_signal`).
+            Mode::Idle if slot_signal_wake(&*g, s) => false,
             Mode::Idle => {
                 g.mode = Mode::ParkedFd;
                 true
@@ -675,11 +922,15 @@ mod global {
     /// predicates (latch is_set etc.) as it always did.
     pub fn end_fd_park() {
         let idx = current_slot();
-        let mut g = slot(idx).lock();
+        let s = slot(idx);
+        let mut g = s.lock();
         match g.mode {
             Mode::ParkedFd | Mode::Notified => g.mode = Mode::Idle,
             m => panic!("end_fd_park in mode {m:?}"),
         }
+        // A byte the signal route wrote already ended this kernel block; the
+        // caller's loop re-tests its predicates next, so the flag is spent.
+        s.signal_wake.store(false, SeqCst);
     }
 
     /// Drain the wake pipe (all pending bytes). Call on wake-fd readability.
@@ -718,7 +969,7 @@ mod global {
             return "MISSING".into();
         };
         let (idx, token) = h.unpack();
-        if idx >= WAITER_CAP {
+        if idx >= slot_cap() {
             return format!("INVALID(slot:{idx})");
         }
         let g = slot(idx).lock();
@@ -740,7 +991,7 @@ mod global {
 pub use global::{
     begin_fd_park, current_handle, describe_word, drain_wake_fd, end_fd_park, ensure_wake_pipe,
     now_ms, park, park_timeout, recheck_cadence_ms, reissue_current_token, sleep, unpark,
-    unpark_word, wake_read_fd,
+    unpark_word, unpark_word_from_signal, wake_read_fd, WaiterSlabInit,
 };
 
 // ===========================================================================
@@ -816,7 +1067,8 @@ mod model_global {
     /// re-check that precedes the park (the Dekker discipline of the latch).
     pub fn current_handle() -> WakerHandle {
         let idx = current_slot();
-        let token = SLOTS[idx].lock().token;
+        // D4484: as `global::current_handle`, so the models check the lock-free read too
+        let token = SLOTS[idx].owner_token();
         WakerHandle::new(idx, token)
     }
 
@@ -868,6 +1120,18 @@ mod model_global {
         }
     }
 
+    /// Signal-route unpark over the model slab (same slot-core entry).
+    pub fn unpark_word_from_signal(word: u64) -> Unparked {
+        let Some(h) = WakerHandle::from_u64(word) else {
+            return Unparked::Stale;
+        };
+        let (idx, token) = h.unpack();
+        if idx >= MODEL_WAITER_CAP {
+            return Unparked::Stale;
+        }
+        SLOTS[idx].unpark_token_from_signal(token)
+    }
+
     /// Pooled-thread reuse boundary, real semantics over the model slab
     /// (outstanding handles go Stale).
     pub fn reissue_current_token() {
@@ -894,12 +1158,16 @@ mod model_global {
     /// the state machine); there is no pipe to register.
     pub fn begin_fd_park() -> bool {
         let idx = current_slot();
-        let mut g = SLOTS[idx].lock();
+        let s = &SLOTS[idx];
+        let mut g = s.lock();
         match g.mode {
             Mode::Notified => {
                 g.mode = Mode::Idle;
                 false
             }
+            // A signal-route wake that found the mutex held is a latched
+            // notification too (see `unpark_token_from_signal`).
+            Mode::Idle if slot_signal_wake(&*g, s) => false,
             Mode::Idle => {
                 g.mode = Mode::ParkedFd;
                 true
@@ -910,11 +1178,15 @@ mod model_global {
 
     pub fn end_fd_park() {
         let idx = current_slot();
-        let mut g = SLOTS[idx].lock();
+        let s = &SLOTS[idx];
+        let mut g = s.lock();
         match g.mode {
             Mode::ParkedFd | Mode::Notified => g.mode = Mode::Idle,
             m => panic!("end_fd_park in mode {m:?}"),
         }
+        // A byte the signal route wrote already ended this kernel block; the
+        // caller's loop re-tests its predicates next, so the flag is spent.
+        s.signal_wake.store(false, SeqCst);
     }
 
     /// Nothing can be queued on a pipe that does not exist.
@@ -944,7 +1216,7 @@ mod model_global {
 pub use model_global::{
     begin_fd_park, current_handle, describe_word, drain_wake_fd, end_fd_park, ensure_wake_pipe,
     now_ms, park, park_timeout, recheck_cadence_ms, reissue_current_token, sleep, unpark,
-    unpark_word, wake_read_fd,
+    unpark_word, unpark_word_from_signal, wake_read_fd,
 };
 
 #[cfg(all(test, not(loom)))]

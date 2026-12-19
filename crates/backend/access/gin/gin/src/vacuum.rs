@@ -203,11 +203,12 @@ pub(crate) fn ginDeletePage(
     }
     let delete_xid = varsup_seams::read_next_transaction_id::call()?;
     {
-        // GinPageSetDeleted wipes the flags; GinPageSetDeleteXid = pd_prune_xid.
+        // GinPageSetDeleted ORs the flag in (ginblock.h:126), keeping the
+        // page's DATA/LEAF/COMPRESSED bits; GinPageSetDeleteXid = pd_prune_xid.
         // SAFETY: pin + exclusive lock held.
         let mut dpage = unsafe { page_mut(d_buffer) };
         let mut dopaque = page_opaque(&dpage.as_ref());
-        dopaque.flags = GIN_DELETED;
+        dopaque.flags |= GIN_DELETED;
         crate::write_opaque(&mut dpage, &dopaque);
         dpage.set_prune_xid(delete_xid);
     }
@@ -400,7 +401,7 @@ pub(crate) fn ginVacuumPostingTreeLeaves(
 
     let mut has_void_page = false;
     loop {
-        let mut tmp_ctx = MemoryContext::new_bump("Gin vacuum temporary context");
+        let mut tmp_ctx = MemoryContext::new_wholesale("Gin vacuum temporary context");
         ginVacuumPostingTreeLeaf(tmp_ctx.mcx(), gvs, buffer)?;
         // SAFETY: pin + exclusive lock held.
         let (empty, rightlink) = {
@@ -664,7 +665,7 @@ fn ginbulkdelete_guts<'mcx>(
 
     let mut roots: Vec<BlockNumber> = Vec::new();
     loop {
-        let mut scratch = MemoryContext::new_bump("Gin vacuum temporary context");
+        let mut scratch = MemoryContext::new_wholesale("Gin vacuum temporary context");
         let res_page = ginVacuumEntryPage(scratch.mcx(), &mut gvs, buffer, &mut roots)?;
 
         // SAFETY: pin + exclusive lock held.

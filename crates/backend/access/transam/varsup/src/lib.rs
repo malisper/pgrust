@@ -178,7 +178,12 @@ fn TransactionIdAdvance(xid: &mut TransactionId) {
 }
 
 fn FullTransactionIdAdvance(dest: &mut FullTransactionId) {
-    dest.value += 1;
+    dest.value = dest.value.wrapping_add(1);
+    // transam.h:133: an incremented value below FirstNormalTransactionId
+    // (wraparound included) is left as is.
+    if dest.value < FirstNormalTransactionId as u64 {
+        return;
+    }
     while dest.xid() < FirstNormalTransactionId {
         dest.value += 1;
     }
@@ -507,9 +512,12 @@ pub fn GetNewObjectId() -> PgResult<Oid> {
         if globals::IsPostmasterEnvironment() {
             tv.nextOid.store(FirstNormalObjectId, Relaxed);
             tv.oidCount.store(0, Relaxed);
+            // D3866: from here an OID a removed object had may name a new one (the program stamps mix this)
+            l2cache::note_oid_wrap();
         } else if tv.nextOid.load(Relaxed) < FirstGenbkiObjectId {
             tv.nextOid.store(FirstNormalObjectId, Relaxed);
             tv.oidCount.store(0, Relaxed);
+            l2cache::note_oid_wrap();
         }
     }
 

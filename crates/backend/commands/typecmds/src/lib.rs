@@ -159,6 +159,12 @@ pub(crate) fn type_name_to_string<'mcx>(mcx: Mcx<'mcx>, tn: &TypeName<'_>) -> Pg
         }
         s.try_push_str(n.as_string().expect("TypeName names").sval)?;
     }
+    if tn.pct_type {
+        s.try_push_str("%TYPE")?;
+    }
+    if !tn.arrayBounds.is_nil() {
+        s.try_push_str("[]")?;
+    }
     Ok(s)
 }
 
@@ -170,13 +176,14 @@ pub fn DefineDomain<'mcx>(
     let mut names: [&str; 4] = [""; 4];
     let nnames = stmt.domainname.len();
     if !(1..=3).contains(&nnames) {
-        return Err(catalog_namespace::improper_qualified_name_joined(
-            stmt.domainname
-                .iter()
-                .map(|n| n.as_string().expect("domainname names").sval)
-                .collect::<Vec<_>>()
-                .join("."),
-        ));
+        let mut joined = String::new();
+        for (i, n) in stmt.domainname.iter().enumerate() {
+            if i > 0 {
+                joined.push('.');
+            }
+            joined.push_str(n.as_string().expect("domainname names").sval);
+        }
+        return Err(catalog_namespace::improper_qualified_name_joined(joined));
     }
     for (i, n) in stmt.domainname.iter().enumerate() {
         names[i] = n.as_string().expect("domainname names").sval;
@@ -585,13 +592,14 @@ fn creation_namespace<'mcx, 'a>(
     let mut names: [&str; 4] = [""; 4];
     let nnames = qualified.len();
     if !(1..=3).contains(&nnames) {
-        return Err(catalog_namespace::improper_qualified_name_joined(
-            qualified
-                .iter()
-                .map(|n| n.as_string().expect("qualified name").sval)
-                .collect::<Vec<_>>()
-                .join("."),
-        ));
+        let mut joined = String::new();
+        for (i, n) in qualified.iter().enumerate() {
+            if i > 0 {
+                joined.push('.');
+            }
+            joined.push_str(n.as_string().expect("qualified name").sval);
+        }
+        return Err(catalog_namespace::improper_qualified_name_joined(joined));
     }
     for (i, n) in qualified.iter().enumerate() {
         names[i] = n.as_string().expect("qualified name").sval;
@@ -835,13 +843,14 @@ pub fn DefineType<'mcx>(
     let mut buf = [""; 4];
     let nnames = names.len();
     if !(1..=3).contains(&nnames) {
-        return Err(catalog_namespace::improper_qualified_name_joined(
-            names
-                .iter()
-                .map(|n| n.as_string().expect("qualified name").sval)
-                .collect::<Vec<_>>()
-                .join("."),
-        ));
+        let mut joined = String::new();
+        for (i, n) in names.iter().enumerate() {
+            if i > 0 {
+                joined.push('.');
+            }
+            joined.push_str(n.as_string().expect("qualified name").sval);
+        }
+        return Err(catalog_namespace::improper_qualified_name_joined(joined));
     }
     for (i, n) in names.iter().enumerate() {
         buf[i] = n.as_string().expect("qualified name").sval;
@@ -1379,18 +1388,20 @@ fn constraint_name<'mcx>(
     domain_name: &str,
     constr: &Constraint<'_>,
     label: &str,
-) -> PgResult<mcx::PgString<'mcx>> {
+) -> PgResult<mcx::PgVec<'mcx, u8>> {
     match constr.conname {
         Some(name) => {
             if pg_constraint::ConstraintNameIsUsed(
                 mcx,
                 pg_constraint::ConstraintCategory::Domain,
                 domain_oid,
-                name,
+                name.as_bytes(),
             )? {
                 return Err(constraint_already_exists(name, domain_name));
             }
-            mcx::PgString::from_str_in(name, mcx)
+            let mut v: mcx::PgVec<'mcx, u8> = mcx::vec_with_capacity_in(mcx, name.len())?;
+            mcx::vec_append_bytes(&mut v, name.as_bytes())?;
+            Ok(v)
         }
         None => {
             pg_constraint::ChooseConstraintName(mcx, domain_name, None, label, domain_namespace, &[])
@@ -1454,7 +1465,7 @@ pub(crate) fn domainAddCheckConstraint<'mcx>(
 
     let ccbin = outfuncs::nodeToString(mcx, expr)?;
     let mut entry = pg_constraint::ConstraintEntry::base(
-        conname.as_str(),
+        &conname,
         domain_namespace,
         pg_constraint::CONSTRAINT_CHECK,
         InvalidOid,
@@ -1482,7 +1493,7 @@ pub(crate) fn domainAddNotNullConstraint<'mcx>(
     let conname =
         constraint_name(mcx, domain_oid, domain_namespace, domain_name, constr, "not_null")?;
     let mut entry = pg_constraint::ConstraintEntry::base(
-        conname.as_str(),
+        &conname,
         domain_namespace,
         pg_constraint::CONSTRAINT_NOTNULL,
         InvalidOid,

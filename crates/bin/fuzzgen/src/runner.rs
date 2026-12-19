@@ -3605,7 +3605,16 @@ mod site_tests {
     /// hard failure; the contracts shape hashes through `Cell::cell_id`.
     #[test]
     fn factory_cell_json_keeps_the_factory_id() {
-        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/sitediff-cell.sh");
+        // internal/scripts lives beside the public workspace (repo root = public/..);
+        // PGRUST_INTERNAL_SCRIPTS overrides it.
+        let scripts = std::env::var("PGRUST_INTERNAL_SCRIPTS")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../internal/scripts"));
+        let script = scripts.join("sitediff-cell.sh");
+        if !script.exists() {
+            eprintln!("skip: {} is absent (the public tree ships without internal/)", script.display());
+            return;
+        }
         let run = |args: &[&str]| -> String {
             let o = std::process::Command::new("bash").arg(&script).args(args).output().expect("bash sitediff-cell.sh");
             assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

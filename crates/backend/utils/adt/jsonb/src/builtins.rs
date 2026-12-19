@@ -209,14 +209,15 @@ pub fn fc_jsonb_array_element_text(
 
 // Text-array argument deconstructed like C (jsonb_op.c:55 deconstruct_array:
 // 8-byte datums + null flags); payload slices are produced lazily so no
-// per-element slice vector is charged against MaxAllocSize.
-struct TextArrayElems<'mcx> {
-    elems: PgVec<'mcx, Datum>,
-    nulls: PgVec<'mcx, bool>,
+// per-element slice vector is charged against MaxAllocSize. Public so the
+// Gravity shim generator can translate the wrappers that read one.
+pub struct TextArrayElems<'mcx> {
+    pub elems: PgVec<'mcx, Datum>,
+    pub nulls: PgVec<'mcx, bool>,
 }
 
 impl<'mcx> TextArrayElems<'mcx> {
-    fn iter(&self) -> impl Iterator<Item = &'mcx [u8]> + '_ {
+    pub fn iter(&self) -> impl Iterator<Item = &'mcx [u8]> + '_ {
         self.elems.iter().zip(self.nulls.iter()).filter(|(_, n)| !**n).map(|(d, _)| {
             // SAFETY: non-null text element datums point into the flat image.
             unsafe { PackedVarlena::from_ptr(d.as_usize() as *const u8) }.data()
@@ -236,7 +237,7 @@ fn text_array_elems<'mcx>(
     let raw = unsafe { core::slice::from_raw_parts(p, types_tuple::varatt::varsize_any(p)) };
     // C: PG_GETARG_ARRAYTYPE_P — a flat 4B-header image for the ARR_* reads.
     let array: &'mcx [u8] = detoast_seams::detoast_attr::call(mcx, raw)?.leak();
-    if !skip_nulls && arrayfuncs::array_contains_nulls(array) {
+    if !skip_nulls && arrayfuncs::array_contains_nulls(array)? {
         return Ok(None);
     }
     let (elems, nulls) = arrayfuncs::deconstruct_array_builtin(mcx, array, TEXTOID, true)?;

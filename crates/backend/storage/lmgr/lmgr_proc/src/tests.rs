@@ -1,4 +1,5 @@
 use super::*;
+use types_storage::storage::NUM_AUXILIARY_PROCS;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
@@ -205,6 +206,50 @@ fn init_proc_global_shapes() {
     SetStartupBufferPinWaitBufId(7);
     assert_eq!(GetStartupBufferPinWaitBufId(), 7);
     SetStartupBufferPinWaitBufId(-1);
+}
+
+// fp-lmgr-proc#1: a PGPROC handed to a new backend carries zeroed fast-path
+// use counts (C's process-local static), not the previous owner's.
+#[test]
+fn init_process_zeroes_fast_path_use_counts() {
+    setup();
+    let _guard = freelist_guard();
+    thread_globals(131);
+
+    InitProcess(BackendType::Backend).unwrap();
+    let procno = MyProc().unwrap();
+    let proc = GetPGProcByNumber(procno);
+    let groups = ProcGlobal().fpLockGroupsPerBackend as usize;
+    unsafe { proc.fp_use_counts(groups)[0].set(FP_LOCK_SLOTS_PER_GROUP as i32) };
+    ProcKill(0, 0);
+
+    // Cycle the freelist until the poisoned slot comes back to a new backend.
+    for _ in 0..ProcGlobal().allProcCount {
+        InitProcess(BackendType::Backend).unwrap();
+        if MyProc().unwrap() == procno {
+            break;
+        }
+        ProcKill(0, 0);
+    }
+    assert_eq!(MyProc().unwrap(), procno);
+    assert_eq!(unsafe { proc.fp_use_counts(groups)[0].get() }, 0);
+    ProcKill(0, 0);
+}
+
+/// D4749: the copy of the last interrupt-raised error (init_small LAST_INTERRUPT, a FATAL's for a terminated backend) goes
+/// in ProcKill, before the unbind, while the thread still charges its session's account. Kept past it, nothing freed it
+/// at the thread's exit (a const-init ManuallyDrop, no TLS destructor) and its bytes stayed on UNBOUND.
+#[test]
+fn prockill_forgets_the_last_interrupt_raised() {
+    setup();
+    let _guard = freelist_guard();
+    thread_globals(141);
+    InitProcess(BackendType::Backend).unwrap();
+    let fatal = types_error::PgError::new(types_error::FATAL, "terminating connection due to administrator command")
+        .with_sqlstate(types_error::ERRCODE_ADMIN_SHUTDOWN);
+    g::NoteInterruptRaised(&fatal);
+    ProcKill(0, 0);
+    assert!(g::TakeInterruptRaised().is_none(), "the error's copy outlived the backend's ProcKill");
 }
 
 #[test]
@@ -628,4 +673,21 @@ fn proc_wait_for_signal_checks_for_interrupts() {
     let interrupted = ProcWaitForSignal(0).interrupted();
     CANCEL_PENDING.with(|c| c.set(false));
     assert!(interrupted, "a pending query cancel must surface from ProcWaitForSignal");
+}
+
+// proc.c:221-380 ShmemInitStruct sizes at C 18.6 LP64: TotalProcs =
+// MaxBackends + NUM_AUXILIARY_PROCS + max_prepared_xacts, sizeof(PGPROC) 832 +
+// xid 4 + XidCacheStatus 2 + statusFlags 1, one fast-path group = 8 + 64.
+#[test]
+fn shmem_block_sizes_match_c_18_6() {
+    setup();
+    thread_globals(130);
+    let total = (MAX_BACKENDS + NUM_AUXILIARY_PROCS + CFG.max_prepared_xacts) as usize;
+    assert_eq!(PGProcShmemSize(&CFG).unwrap(), total * 839);
+    assert_eq!(FastPathLockShmemSize(&CFG).unwrap(), total * 72);
+    assert_eq!(C_SIZEOF_PROC_HDR, 128);
+    assert_eq!(
+        ProcGlobalShmemSize(&CFG).unwrap(),
+        C_SIZEOF_PROC_HDR + C_SIZEOF_SLOCK_T + total * 839 + total * 72
+    );
 }

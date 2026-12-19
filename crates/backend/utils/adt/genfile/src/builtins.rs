@@ -1,5 +1,5 @@
 use datum::Datum;
-use types_core::Oid;
+use types_core::{Oid, BOOLOID, INT8OID, RECORDOID, TIMESTAMPTZOID};
 use types_error::{PgError, PgResult};
 use types_fmgr::{
     varlena_result, FmgrBuiltin, FmgrInfo, FunctionCallInfoBaseData as Fcinfo, PGFunction,
@@ -9,13 +9,16 @@ use crate::{
     convert_and_check_filename, io_error_path, log_directory, os_name_bytes, os_path,
     time_t_to_timestamptz, tmpdir_path, PG_LOGICAL_MAPPINGS_DIR, PG_LOGICAL_SNAPSHOTS_DIR, XLOGDIR,
 };
+use elog::PCT_M;
 
 // text_to_cstring (genfile.c): raw server-encoding bytes, not necessarily
 // UTF-8 (SQL_ASCII databases).
 fn arg_filename(fcinfo: &Fcinfo, i: usize) -> PgResult<Vec<u8>> {
     // SAFETY: these builtins are strict; arg i is a non-null text datum.
     let raw = unsafe { fcinfo.arg_varlena_packed(i) }?;
-    Ok(raw.data().to_vec())
+    let data = raw.data();
+    let end = data.iter().position(|&b| b == 0).unwrap_or(data.len());
+    Ok(::mcx::std_vec_from_slice("adt", &data[..end])?)
 }
 
 fn bytes_result(fcinfo: &Fcinfo, bytes: &[u8]) -> PgResult<Datum> {
@@ -146,15 +149,8 @@ fn stat_words(md: &std::fs::Metadata, path: &[u8]) -> (i64, i64, i64, i64) {
     }
 }
 
-#[track_caller]
-#[cold]
-#[inline(never)]
-fn not_row_type() -> Box<PgError> {
-    Box::new(PgError::error("return type must be a row type"))
-}
-
 fn stat_file(
-    flinfo: Option<&mut FmgrInfo>,
+    _flinfo: Option<&mut FmgrInfo>,
     fcinfo: &mut Fcinfo,
     missing_ok: bool,
 ) -> PgResult<Datum> {
@@ -166,17 +162,21 @@ fn stat_file(
             if missing_ok && e.kind() == std::io::ErrorKind::NotFound {
                 return Ok(fcinfo.return_null());
             }
-            return Err(io_error_path(&e, "could not stat file ", &filename, ": %m"));
+            return Err(io_error_path(&e, "could not stat file ", &filename, &format!(": {PCT_M}")));
         }
     };
 
-    let flinfo = flinfo.expect("pg_stat_file: resolved FmgrInfo required");
     let mcx = fcinfo.result_mcx();
-    let resolved = funcapi::get_call_result_type(mcx, flinfo, None)?;
-    if resolved.class != funcapi::TypeFuncClass::Composite {
-        return Err(not_row_type());
-    }
-    let tupdesc = resolved.result_tuple_desc.expect("composite result carries a tupdesc");
+    let mut tupdesc = ::tupdesc::CreateTemplateTupleDesc(mcx, 6)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 1, Some("size"), INT8OID, -1, 0)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 2, Some("access"), TIMESTAMPTZOID, -1, 0)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 3, Some("modification"), TIMESTAMPTZOID, -1, 0)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 4, Some("change"), TIMESTAMPTZOID, -1, 0)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 5, Some("creation"), TIMESTAMPTZOID, -1, 0)?;
+    ::tupdesc::TupleDescInitEntry(&mut tupdesc, 6, Some("isdir"), BOOLOID, -1, 0)?;
+    tupdesc.tdtypeid = RECORDOID;
+    tupdesc.tdtypmod = -1;
+    ::typcache_seams::assign_record_type_typmod::call(&mut tupdesc)?;
 
     let (f_size, f_atime, f_mtime, f_ctime) = stat_words(&md, &filename);
     let values = [
@@ -202,15 +202,16 @@ pub fn fc_pg_stat_file(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> Pg
 }
 
 pub fn fc_pg_stat_file_1arg(flinfo: Option<&mut FmgrInfo>, fcinfo: &mut Fcinfo) -> PgResult<Datum> {
-    stat_file(flinfo, fcinfo, false)
+    let missing_ok = fcinfo.nargs() == 2 && fcinfo.arg_bool(1);
+    stat_file(flinfo, fcinfo, missing_ok)
 }
 
 fn open_dir_error(e: &std::io::Error, dir: &[u8]) -> Box<PgError> {
-    io_error_path(e, "could not open directory ", dir, ": %m")
+    io_error_path(e, "could not open directory ", dir, &format!(": {PCT_M}"))
 }
 
 fn read_dir_error(e: &std::io::Error, dir: &[u8]) -> Box<PgError> {
-    io_error_path(e, "could not read directory ", dir, ": %m")
+    io_error_path(e, "could not read directory ", dir, &format!(": {PCT_M}"))
 }
 
 // readdir's d_name: raw bytes, whatever the file system holds (C returns
@@ -228,7 +229,7 @@ fn ls_dir(
 
     let mut missing_ok = false;
     let mut include_dot_dirs = false;
-    if three_args {
+    if three_args || fcinfo.nargs() == 3 {
         if !fcinfo.argisnull(1) {
             missing_ok = fcinfo.arg_bool(1);
         }
@@ -312,7 +313,7 @@ fn ls_dir_files(
             continue;
         }
 
-        let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+        let mut path = ::mcx::std_vec_with_capacity("adt", dir.len() + 1 + name.len())?;
         path.extend_from_slice(dir.as_bytes());
         path.push(b'/');
         path.extend_from_slice(&name);
@@ -322,7 +323,7 @@ fn ls_dir_files(
                 if e.kind() == std::io::ErrorKind::NotFound {
                     continue;
                 }
-                return Err(io_error_path(&e, "could not stat file ", &path, ": %m"));
+                return Err(io_error_path(&e, "could not stat file ", &path, &format!(": {PCT_M}")));
             }
         };
 
@@ -406,7 +407,8 @@ pub fn fc_pg_ls_replslotdir(
     let slotname = match core::str::from_utf8(&slotname_bytes) {
         Ok(s) if slot::SearchNamedReplicationSlot(s, true)?.is_some() => s,
         _ => {
-            let mut msg = b"replication slot \"".to_vec();
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"replication slot \"");
             msg.extend_from_slice(&slotname_bytes);
             msg.extend_from_slice(b"\" does not exist");
             return Err(Box::new(

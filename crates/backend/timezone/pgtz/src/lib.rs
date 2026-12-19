@@ -1,20 +1,18 @@
 //! pgtz.c: tz directory, pg_tzset cache, session/log timezone globals.
-//! Cache entries are leaked (C's dynahash entries are permanent; a `pg_tz *`
-//! stays valid for the backend's life) — `&'static PgTz`, no refcounts.
 //!
-//! The cache is PROCESS-global and never freed. It must be: `&'static PgTz`
-//! pointers escape the owning thread — `DynamicZoneAbbrev` (adt_datetime
-//! tz.rs) caches them in the process-shared zone-abbreviation table, and GUC
-//! extras carry them — so a session- or thread-scoped arena here turns every
-//! such consumer into a use-after-free once the first resolving session ends
-//! (the pg_timezone_abbrevs localtime/clock.rs:32 garbage-`defaulttype`
-//! panic). C never has this problem because its dynahash lives in
-//! TopMemoryContext for the life of the (single-session) process.
+//! The cache is PER SESSION like C's `timezone_cache` (pgtz.c:209, freed
+//! with the backend): a thread-local map of shared handles (`PgTzRef`),
+//! released at session exit via mcx session cleanup, no cap on POSIX zones.
+//! Handles, not `&'static` pointers: a zone escapes its session (the
+//! process-shared DynamicZoneAbbrev table, GUC extras, log_timezone on
+//! helper threads), and each holder's own reference keeps it alive -- the
+//! earlier session-arena attempt's use-after-free (localtime/clock.rs:32).
 
+use core::cell::RefCell;
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
-use localtime::{pg_tz_acceptable, tzload, tzparse, PgTz, TzLoadError, TzState, TZ_STRLEN_MAX};
+use localtime::{pg_tz_acceptable, tzload, tzparse, PgTz, PgTzRef, TzLoadError, TzState, TZ_STRLEN_MAX};
 use pgstrcasecmp::pg_toupper;
 use types_core::primitive::MAXPGPATH;
 use types_error::{PgError, PgResult, ERROR, LOG};
@@ -29,29 +27,52 @@ const SECS_PER_MINUTE: i64 = 60;
 // which formats log timestamps in log_timezone); re-exported here so callers
 // keep pgtz.c's names.
 pub use localtime::globals::{
-    log_timezone, session_timezone, set_log_timezone, set_session_timezone,
+    log_timezone, session_timezone, set_log_timezone, set_session_timezone, with_session_timezone,
 };
+use elog::PCT_M;
 
 // DIVERGENCE from pg_TZDIR: PGRUST_TZDIR (runtime) / PGRUST_PGSHAREDIR
 // (build) take precedence over C's get_share_path resolution (harness
-// override; boot-smoke.sh exports them).
+// override; boot-smoke.sh exports them), and a share/timezone staged beside
+// the binary (main_main build.rs) is found without an install step.
+/// `<exe dir>/share/<sub>` when the build staged it (main_main build.rs).
+fn staged_share_dir(sub: &str) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?.join("share").join(sub);
+    dir.is_dir().then(|| dir.to_string_lossy().into_owned())
+}
+
+/// C's `SYSTEMTZDIR` (configure --with-system-tzdata=DIR), here the
+/// build-time `PGRUST_SYSTEM_TZDATA`.
+const SYSTEM_TZDIR: Option<&str> = option_env!("PGRUST_SYSTEM_TZDATA");
+
 fn pg_tzdir() -> &'static str {
     static TZDIR: OnceLock<String> = OnceLock::new();
     TZDIR.get_or_init(|| {
         if let Ok(dir) = std::env::var("PGRUST_TZDIR") {
             return dir;
         }
-        let mut dir = if let Some(share) = option_env!("PGRUST_PGSHAREDIR") {
-            String::from(share)
-        } else {
-            let exec = init_small::globals::my_exec_path();
-            let len = exec.iter().position(|&b| b == 0).unwrap_or(exec.len());
-            pg_path::get_share_path(&String::from_utf8_lossy(&exec[..len]))
-        };
-        dir.push_str("/timezone");
-        dir.truncate(MAXPGPATH - 1);
-        dir
+        resolve_tzdir(SYSTEM_TZDIR, staged_share_dir("timezone"))
     })
+}
+
+fn resolve_tzdir(system_tzdir: Option<&str>, staged: Option<String>) -> String {
+    if let Some(sys) = system_tzdir {
+        return sys.to_string();
+    }
+    if let Some(staged) = staged {
+        return staged;
+    }
+    let mut dir = if let Some(share) = option_env!("PGRUST_PGSHAREDIR") {
+        String::from(share)
+    } else {
+        let exec = init_small::globals::my_exec_path();
+        let len = exec.iter().position(|&b| b == 0).unwrap_or(exec.len());
+        pg_path::get_share_path(&String::from_utf8_lossy(&exec[..len]))
+    };
+    dir.push_str("/timezone");
+    dir.truncate(MAXPGPATH - 1);
+    dir
 }
 
 fn read_file_into(path: &str, buf: &mut [u8]) -> Option<usize> {
@@ -144,33 +165,44 @@ fn scan_directory_ci(dirname: &str, fname: &[u8]) -> PgResult<Option<String>> {
     Ok(found)
 }
 
-// Process-lifetime cache (see the module doc): entries are Box::leak'd, the
-// map itself is never dropped. Lookups are cold (SET timezone, zone-name
-// decode), so a plain Mutex is fine; BTreeMap keeps the init const (no once
-// site) and the iteration order deterministic.
-static TIMEZONE_CACHE: Mutex<BTreeMap<Box<[u8]>, &'static PgTz>> = Mutex::new(BTreeMap::new());
+thread_local! {
+    // pgtz.c timezone_cache; `None` until the first resolve arms the release.
+    static TIMEZONE_CACHE: RefCell<Option<BTreeMap<Box<[u8]>, PgTzRef>>> =
+        const { RefCell::new(None) };
+}
 
-// Entries are permanent and process-wide (C's per-backend hash dies with the
-// backend). File-backed zones are a finite set; POSIX-spec names (any
-// "<abc>0"-style designator) are caller-invented, so they are capped.
-const MAX_PARSED_ZONES: usize = 4096;
-static PARSED_ZONES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+fn cache_lookup(uppername: &[u8]) -> Option<PgTzRef> {
+    TIMEZONE_CACHE.with(|c| c.borrow().as_ref().and_then(|m| m.get(uppername).cloned()))
+}
 
-#[cold]
-fn too_many_parsed_zones(name: &[u8]) -> Box<PgError> {
-    PgError::error(format!(
-        "too many distinct POSIX-style time zone specifications (limit {MAX_PARSED_ZONES}): \"{}\"",
-        String::from_utf8_lossy(name)
-    ))
-    .with_sqlstate(types_error::ERRCODE_PROGRAM_LIMIT_EXCEEDED)
-    .into()
+fn cache_insert(uppername: &[u8], tz: PgTz) -> PgTzRef {
+    TIMEZONE_CACHE.with(|c| {
+        let mut slot = c.borrow_mut();
+        let map = slot.get_or_insert_with(|| {
+            mcx::register_session_cleanup(Box::new(release_session_cache));
+            BTreeMap::new()
+        });
+        map.entry(uppername.into()).or_insert_with(|| PgTzRef::new(tz)).clone()
+    })
+}
+
+/// Session exit: drop this session's entries and its session timezone handle
+/// (zones referenced elsewhere live on through their own handles).
+pub fn release_session_cache() {
+    TIMEZONE_CACHE.with(|c| *c.borrow_mut() = None);
+    set_session_timezone(None);
+}
+
+/// Zones this session still caches (0 after `release_session_cache`).
+pub fn session_cache_len() -> usize {
+    TIMEZONE_CACHE.with(|c| c.borrow().as_ref().map_or(0, BTreeMap::len))
 }
 
 /// Load a timezone from file or cache; does not verify acceptability. "GMT"
 /// always goes to tzparse(), never the filesystem, as in C. `Ok(None)` is
 /// C's NULL (unknown zone); `Err` is an ereport that unwound out of tzload
 /// (the AllocateDir descriptor-cap refusal, fd.c:2916) or the GMT elog.
-pub fn pg_tzset(tzname: &[u8]) -> PgResult<Option<&'static PgTz>> {
+pub fn pg_tzset(tzname: &[u8]) -> PgResult<Option<PgTzRef>> {
     if tzname.len() > TZ_STRLEN_MAX {
         return Ok(None); /* not going to fit */
     }
@@ -181,13 +213,12 @@ pub fn pg_tzset(tzname: &[u8]) -> PgResult<Option<&'static PgTz>> {
     }
     let uppername = &upper[..tzname.len()];
 
-    if let Some(tz) = TIMEZONE_CACHE.lock().unwrap().get(uppername).copied() {
+    if let Some(tz) = cache_lookup(uppername) {
         return Ok(Some(tz));
     }
 
     let mut tzstate = Box::new(TzState::new());
     let mut canonname = [0u8; TZ_STRLEN_MAX + 1];
-    let mut parsed = false;
 
     if uppername == b"GMT" {
         if !tzparse(uppername, &mut tzstate, true) {
@@ -204,35 +235,16 @@ pub fn pg_tzset(tzname: &[u8]) -> PgResult<Option<&'static PgTz>> {
                     return Ok(None);
                 }
                 canonname[..uppername.len()].copy_from_slice(uppername);
-                parsed = true;
             }
         }
     }
 
-    // Two threads racing on the same uncached zone both build it; the first
-    // insert wins and the loser's build is dropped, so every caller — and the
-    // process-shared pointer caches downstream — sees ONE permanent entry.
-    let mut map = TIMEZONE_CACHE.lock().unwrap();
-    if parsed
-        && !map.contains_key(uppername)
-        && PARSED_ZONES.load(std::sync::atomic::Ordering::Relaxed) >= MAX_PARSED_ZONES
-    {
-        return Err(too_many_parsed_zones(uppername));
-    }
-    Ok(Some(*map.entry(uppername.into()).or_insert_with(|| {
-        if parsed {
-            PARSED_ZONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        Box::leak(Box::new(PgTz {
-            tzname: canonname,
-            state: *tzstate,
-        }))
-    })))
+    Ok(Some(cache_insert(uppername, PgTz { tzname: canonname, state: *tzstate })))
 }
 
 /// Fixed-GMT-offset zone: seconds, positive = west of Greenwich (POSIX sign
 /// convention); the displayable abbreviation uses the ISO convention.
-pub fn pg_tzset_offset(gmtoffset: i64) -> PgResult<Option<&'static PgTz>> {
+pub fn pg_tzset_offset(gmtoffset: i64) -> PgResult<Option<PgTzRef>> {
     // pgtz.c:322 `absoffset = (gmtoffset < 0) ? -gmtoffset : gmtoffset`:
     // for LONG_MIN (check_timezone's (long) cast of an infinite/huge hours
     // value) C's negation wraps and the resulting "<+-...>" name fails
@@ -301,8 +313,11 @@ fn push_2d(buf: &mut [u8], len: &mut usize, v: i64) {
 
 /// Called before GUC init so log_timezone is valid for elog timestamps.
 pub fn pg_timezone_initialize() -> PgResult<()> {
+    // pgtz.c:209 hash_create("Timezones"): the backend's context row; the
+    // entries themselves live in the process-global cache above.
+    let _: &'static mcx::MemoryContext = mcx::session_root("Timezones");
     let tz = pg_tzset(b"GMT")?;
-    set_session_timezone(tz);
+    set_session_timezone(tz.clone());
     set_log_timezone(tz);
     Ok(())
 }
@@ -314,18 +329,18 @@ pub struct PgTzEnum {
     baselen: usize,
     depth: isize,
     dirdesc: [Option<types_storage::Dir>; MAX_TZDIR_DEPTH],
-    dirname: [Option<String>; MAX_TZDIR_DEPTH],
+    dirname: [Option<fd::PgPath>; MAX_TZDIR_DEPTH],
     tz: Box<PgTz>,
 }
 
 pub fn pg_tzenumerate_start() -> PgResult<PgTzEnum> {
-    let startdir = pg_tzdir().to_string();
+    let startdir = fd::PgPath::from(pg_tzdir());
     let baselen = startdir.len() + 1;
-    let dirdesc = fd::AllocateDir(&startdir)?;
+    let dirdesc = fd::AllocateDirPath(&startdir)?;
     if dirdesc.is_none() {
         return Err(elog::ereport(ERROR)
             .errcode_for_file_access()
-            .errmsg(format!("could not open directory \"{startdir}\": %m"))
+            .errmsg(format!("could not open directory \"{startdir}\": {PCT_M}"))
             .into_error()
             .into());
     }
@@ -356,50 +371,31 @@ pub fn pg_tzenumerate_next(dir: &mut PgTzEnum) -> PgResult<Option<&PgTz>> {
         let d = dir.depth as usize;
         let dirname = dir.dirname[d].clone().unwrap();
 
-        let Some(entry) = fd::ReadDir(dir.dirdesc[d], &dirname)? else {
+        let Some(entry) = fd::ReadDirEntry(dir.dirdesc[d], &dirname, ERROR)? else {
             fd::FreeDir(dir.dirdesc[d].take())?;
             dir.dirname[d] = None;
             dir.depth -= 1;
             continue;
         };
 
-        if entry.d_name.as_bytes().first() == Some(&b'.') {
+        if entry.d_name.first() == Some(&b'.') {
             continue;
         }
 
-        let mut fullname = dirname;
-        fullname.push('/');
-        fullname.push_str(&entry.d_name);
+        let fullname = dirname.join(&entry.d_name);
 
-        // C get_dirent_type (unported common/file_utils.c:592): symlink-
-        // following stat here; the failure is ereport(ERROR,
-        // errcode_for_file_access(), "could not stat file \"%s\": %m") with
-        // stat's errno behind both the SQLSTATE and the %m text.
-        let meta = match std::fs::metadata(&fullname) {
-            Ok(meta) => meta,
-            Err(e) => {
-                let mut report = elog::ereport(ERROR);
-                if let Some(errno) = e.raw_os_error() {
-                    report = report.with_saved_errno(errno);
-                }
-                return Err(report
-                    .errcode_for_file_access()
-                    .errmsg(format!("could not stat file \"{fullname}\": %m"))
-                    .into_error()
-                    .into());
-            }
-        };
-        if meta.is_dir() {
+        // pgtz.c:450 get_dirent_type(fullname, direntry, true, ERROR).
+        if fd::get_dirent_type_path(&fullname, entry.d_type, true, ERROR)? == fd::PgFileType::Dir {
             if dir.depth >= (MAX_TZDIR_DEPTH - 1) as isize {
                 return Err(
                     PgError::error("timezone directory stack overflow".to_string()).into(),
                 );
             }
-            let sub = fd::AllocateDir(&fullname)?;
+            let sub = fd::AllocateDirPath(&fullname)?;
             if sub.is_none() {
                 return Err(elog::ereport(ERROR)
                     .errcode_for_file_access()
-                    .errmsg(format!("could not open directory \"{fullname}\": %m"))
+                    .errmsg(format!("could not open directory \"{fullname}\": {PCT_M}"))
                     .into_error()
                     .into());
             }
@@ -410,7 +406,7 @@ pub fn pg_tzenumerate_next(dir: &mut PgTzEnum) -> PgResult<Option<&PgTz>> {
         }
 
         // tzload() not pg_tzset(), so the cache isn't filled.
-        let relname = fullname[dir.baselen..].as_bytes();
+        let relname = &fullname[dir.baselen..];
         match tzload(relname, None, &mut dir.tz.state, true) {
             Ok(()) => {}
             Err(TzLoadError::Report(e)) => return Err(e),

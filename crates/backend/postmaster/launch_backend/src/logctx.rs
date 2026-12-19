@@ -19,8 +19,8 @@ struct LiveBackendLogContext;
 
 static LIVE: LiveBackendLogContext = LiveBackendLogContext;
 
-fn with_port<R>(f: impl FnOnce(&types_startup::Port) -> R) -> Option<R> {
-    g::TryWithMyProcPort(f)
+fn with_port<R>(f: impl FnOnce(&types_startup::PortLogView) -> R) -> Option<R> {
+    g::TryWithPortLogView(f)
 }
 
 impl BackendLogContext for LiveBackendLogContext {
@@ -52,6 +52,18 @@ impl BackendLogContext for LiveBackendLogContext {
 
     fn remote_port(&self) -> Option<String> {
         with_port(|p| p.remote_port.clone())
+    }
+
+    fn local_host(&self) -> Option<String> {
+        let laddr = with_port(|p| p.laddr)?;
+        let mut host = String::new();
+        ip::pg_getnameinfo_all(
+            &laddr,
+            Some(&mut host),
+            None,
+            ip::sys::NI_NUMERICHOST | ip::sys::NI_NUMERICSERV,
+        );
+        Some(host)
     }
 
     fn backend_type(&self) -> Option<String> {

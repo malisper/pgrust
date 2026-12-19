@@ -1,14 +1,14 @@
-use elog::ereport;
+use std::cell::RefCell;
+use std::io::BufReader;
+
+use elog::{ereport, PCT_M};
 use types_error::{ErrorLevel, PgResult};
 use types_startup::AuthToken;
 
 use crate::{loc, CONF_FILE_MAX_DEPTH};
 
-// C reads via AllocateFile + pg_get_line_append; auth config files are small
-// text, so the handle carries the whole content (guc_file precedent) and the
-// tokenizer walks its lines.
-pub struct FileHandle {
-    pub content: Vec<u8>,
+pub struct FileHandle<R> {
+    pub(crate) reader: RefCell<R>,
     pub depth: i32,
 }
 
@@ -94,14 +94,20 @@ pub(crate) fn next_token(
     saw_quote || !buf.is_empty()
 }
 
-pub(crate) fn make_auth_token(token: &[u8], quoted: bool) -> AuthToken {
+pub(crate) fn make_auth_token(token: &[u8], quoted: bool) -> PgResult<AuthToken> {
     let lossy = std::str::from_utf8(token).is_err();
-    AuthToken {
+    let raw = if lossy {
+        Some(::mcx::std_vec_from_slice("hba", token)?)
+    } else {
+        None
+    };
+    Ok(AuthToken {
         string: String::from_utf8_lossy(token).into_owned(),
         quoted,
         regex: false,
         lossy,
-    }
+        raw,
+    })
 }
 
 pub(crate) fn copy_auth_token(input: &AuthToken) -> AuthToken {
@@ -127,7 +133,10 @@ pub(crate) fn regcomp_auth_token(
         return Ok(0); // nothing to compile
     }
 
-    let pattern = &token.string.as_bytes()[1..];
+    // C compiles the file bytes (pg_mb2wchar_with_len over token->string + 1);
+    // at authentication time the encoding is SQL_ASCII, so a non-UTF-8
+    // pattern byte is one code point that matches the same identity byte.
+    let pattern = &crate::token_bytes(token)[1..];
     let cx = mcx::MemoryContext::new("regcomp_auth_token");
     let wstr = mbutils_seams::pg_mb2wchar_with_len::call(cx.mcx(), pattern)?;
     match regex_core_seams::pg_regcomp::call(&wstr, REG_ADVANCED, types_core::catalog::C_COLLATION_OID)? {
@@ -158,8 +167,10 @@ pub(crate) fn regcomp_auth_token(
 
 // regexec_auth_token (hba.c:348): Ok(true) = match, Ok(false) = REG_NOMATCH,
 // Err(msg) = hard regexec failure (the caller raises its own ereport).
+// `matchstr` is the identity's bytes (C: const char *match, strlen'd into
+// pg_wchars): a non-UTF-8 system user matches the pattern byte for byte.
 pub(crate) fn regexec_auth_token(
-    matchstr: &str,
+    matchstr: &[u8],
     token: &AuthToken,
     pmatch: &mut [::regex::RegMatch],
 ) -> PgResult<Result<bool, String>> {
@@ -167,8 +178,7 @@ pub(crate) fn regexec_auth_token(
 
     debug_assert!(token.regex && token.string.starts_with('/'));
     let cx = mcx::MemoryContext::new("regexec_auth_token");
-    let wpat =
-        mbutils_seams::pg_mb2wchar_with_len::call(cx.mcx(), &token.string.as_bytes()[1..])?;
+    let wpat = mbutils_seams::pg_mb2wchar_with_len::call(cx.mcx(), &crate::token_bytes(token)[1..])?;
     // Recompile of a parse-validated pattern (see regcomp_auth_token). C
     // executes the stored regex_t and cannot fail here; a recompile
     // refusal (engine state diverged since parse time) is surfaced as a
@@ -181,7 +191,7 @@ pub(crate) fn regexec_auth_token(
         RegcompResult::Compiled(re) => re,
         RegcompResult::Failed(f) => return Ok(Err(f.message)),
     };
-    let wstr = mbutils_seams::pg_mb2wchar_with_len::call(cx.mcx(), matchstr.as_bytes())?;
+    let wstr = mbutils_seams::pg_mb2wchar_with_len::call(cx.mcx(), matchstr)?;
     let result = match regex_core_seams::pg_regexec::call(&re, &wstr, 0, pmatch)? {
         RegexecResult::Matched => Ok(true),
         RegexecResult::NoMatch => Ok(false),
@@ -191,14 +201,14 @@ pub(crate) fn regexec_auth_token(
     Ok(result)
 }
 
-pub fn free_auth_file(_file: FileHandle, _depth: i32) {}
+pub fn free_auth_file<R>(_file: FileHandle<R>, _depth: i32) {}
 
 pub fn open_auth_file(
     filename: &str,
     elevel: ErrorLevel,
     depth: i32,
     err_msg: &mut Option<String>,
-) -> PgResult<Option<FileHandle>> {
+) -> PgResult<Option<FileHandle<impl std::io::BufRead>>> {
     if depth > CONF_FILE_MAX_DEPTH {
         let msg = format!("could not open file \"{filename}\": maximum nesting depth exceeded");
         ereport(elevel)
@@ -209,14 +219,14 @@ pub fn open_auth_file(
         return Ok(None);
     }
 
-    match std::fs::read(filename) {
-        Ok(content) => Ok(Some(FileHandle { content, depth })),
+    match std::fs::File::open(filename) {
+        Ok(file) => Ok(Some(FileHandle { reader: RefCell::new(BufReader::new(file)), depth })),
         Err(e) => {
             let errno = e.raw_os_error().unwrap_or(0);
             ereport(elevel)
                 .with_saved_errno(errno)
                 .errcode_for_file_access()
-                .errmsg(format!("could not open file \"{filename}\": %m"))
+                .errmsg(format!("could not open file \"{filename}\": {PCT_M}"))
                 .finish(loc(620, "open_auth_file"))?;
             *err_msg = Some(format!(
                 "could not open file \"{filename}\": {}",

@@ -349,3 +349,19 @@ fn membership_cache_slot_is_dropped_with_the_thread() {
     assert!(core::mem::needs_drop::<membership::MembershipSlot>());
 }
 
+
+// audit-18.6 fp-adt-acl-p1#2: check_acl tests the element type before
+// dimensionality (acl.c:593-600); an empty array carries no dimension words.
+#[test]
+fn check_acl_empty_wrong_elemtype_is_wrong_data_type() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&23u32.to_le_bytes());
+    let err = varlena::check_acl_payload(&payload).unwrap_err();
+    assert_eq!(err.message(), "ACL array contains wrong data type");
+
+    payload[8..12].copy_from_slice(&ACLITEMOID.to_le_bytes());
+    let err = varlena::check_acl_payload(&payload).unwrap_err();
+    assert_eq!(err.message(), "ACL arrays must be one-dimensional");
+}

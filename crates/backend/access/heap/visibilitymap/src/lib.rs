@@ -4,6 +4,7 @@
 
 #![allow(non_snake_case)]
 
+use ::elog::CritSection;
 use ::bufmgr_seams::BufferPin;
 use ::types_core::{
     BlockNumber, Buffer, BufferIsValid, ForkNumber, InvalidBlockNumber, InvalidXLogRecPtr,
@@ -154,6 +155,50 @@ pub fn vm_all_visible(
     vmbuf: &mut VmBuffer,
 ) -> PgResult<bool> {
     Ok(visibilitymap_get_status(rel, heapBlk, vmbuf)? & VISIBILITYMAP_ALL_VISIBLE != 0)
+}
+
+pub fn vm_nblocks(rel: &RelationData<'_>) -> PgResult<BlockNumber> {
+    let rlocator = bufmgr_seams::relation_smgr_locator::call(rel);
+    let fork = ForkNumber::VISIBILITYMAP_FORKNUM;
+    let n = smgr_seams::smgr_cached_nblocks::call(rlocator, fork);
+    if n != InvalidBlockNumber {
+        return Ok(n);
+    }
+    if smgr_seams::smgr_exists::call(rlocator, fork)? {
+        smgr_seams::smgr_nblocks::call(rlocator, fork)
+    } else {
+        Ok(0)
+    }
+}
+
+pub fn vm_all_visible_by_locator(
+    rlocator: ::types_storage::RelFileLocator,
+    permanent: bool,
+    vm_nblocks: BlockNumber,
+    heapBlk: BlockNumber,
+    vmbuf: &mut VmBuffer,
+) -> PgResult<bool> {
+    let mapBlock = HEAPBLK_TO_MAPBLOCK(heapBlk);
+    if mapBlock >= vm_nblocks {
+        return Ok(false);
+    }
+    if !matches!(&vmbuf.pin, Some(_) if vmbuf.map_block == mapBlock) {
+        if let Some(pin) = vmbuf.pin.take() {
+            pin.release();
+        }
+        let buf = bufmgr_seams::read_buffer_without_relcache::call(
+            rlocator,
+            ForkNumber::VISIBILITYMAP_FORKNUM,
+            mapBlock,
+            ReadBufferMode::ZeroOnError,
+            None,
+            permanent,
+        )?;
+        vmbuf.pin = Some(BufferPin::adopt(buf).expect("vm_all_visible_by_locator: invalid buffer"));
+        vmbuf.map_block = mapBlock;
+    }
+    let page = vmbuf.pin.as_ref().expect("pinned").page();
+    Ok(!page.is_new() && status_from_page(page, heapBlk) & VISIBILITYMAP_ALL_VISIBLE != 0)
 }
 
 /// `VM_ALL_FROZEN` (visibilitymap.h).
@@ -319,12 +364,12 @@ pub fn visibilitymap_set(
     let status = (unsafe { *map_byte_ptr } >> mapOffset) & VISIBILITYMAP_VALID_BITS;
     let res = (|| -> PgResult<()> {
         if flags != status {
-            init_small::globals::StartCriticalSection();
-            let res = set_bits_and_log(
-                rel, heapBuf, recptr, pin, cutoff_xid, flags, map_byte_ptr, mapOffset,
-            );
-            init_small::globals::EndCriticalSection();
-            res?;
+            // visibilitymap.c:313 START_CRIT_SECTION() .. :344 END.
+            CritSection::run(|| {
+                set_bits_and_log(
+                    rel, heapBuf, recptr, pin, cutoff_xid, flags, map_byte_ptr, mapOffset,
+                )
+            })?;
         }
         Ok(())
     })();
@@ -393,10 +438,8 @@ pub fn visibilitymap_clear(
 }
 
 // upstream f581fa729d8e (18.5): Fix VM clear WAL logging by registering VM blocks
-/// `visibilitymap_clear_locked`: like `visibilitymap_clear`, except the caller
-/// already holds the VM buffer's exclusive lock and unlocks it afterwards
-/// (typically after registering the buffer in the WAL record and stamping its
-/// LSN). Returns whether any bit was actually cleared.
+/// `visibilitymap_clear_locked`: `visibilitymap_clear` with the caller holding
+/// (and later releasing) the VM buffer's exclusive lock -> any bit cleared.
 pub fn visibilitymap_clear_locked(
     _rel: &RelationData<'_>,
     heapBlk: BlockNumber,
@@ -457,8 +500,8 @@ pub fn visibilitymap_prepare_truncate(
             return Ok(InvalidBlockNumber);
         };
         let guard = pin.lock_exclusive()?;
-        init_small::globals::StartCriticalSection();
-        let res = (|| -> PgResult<()> {
+        // visibilitymap.c:521 START_CRIT_SECTION() .. :550 END.
+        let res = CritSection::run(|| -> PgResult<()> {
             // SAFETY: exclusive content lock held for `guard`'s lifetime;
             // CONTENTS_OFF..CONTENTS_OFF+MAPSIZE is in-page.
             let map = unsafe {
@@ -482,8 +525,7 @@ pub fn visibilitymap_prepare_truncate(
                 xloginsert_seams::log_newpage_buffer::call(pin.buffer(), false)?;
             }
             Ok(())
-        })();
-        init_small::globals::EndCriticalSection();
+        });
         guard.unlock();
         pin.release();
         res?;

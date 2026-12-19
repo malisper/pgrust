@@ -94,12 +94,63 @@ fn setup_backend(pid: i32) {
     g::SetMyLatch(Some(latch));
 }
 
+fn scratch_root_of(pid: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("pgrust_auth_{pid}"))
+}
+
+/// The process's scratch directory: hba files, socket directories and LDAP
+/// files all sit under it, and it goes at the process's exit (a panicking
+/// test skips its own cleanup).
+pub(crate) fn scratch_root() -> std::path::PathBuf {
+    static AT_EXIT: Once = Once::new();
+    AT_EXIT.call_once(|| {
+        extern "C" fn gone() {
+            let _ = std::fs::remove_dir_all(scratch_root_of(std::process::id()));
+        }
+        extern "C" {
+            fn atexit(f: extern "C" fn()) -> core::ffi::c_int;
+        }
+        // SAFETY: the C library's atexit, given a function that cannot
+        // unwind (it ignores the removal's error).
+        unsafe { atexit(gone) };
+    });
+    let root = scratch_root_of(std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    root
+}
+
+/// A run of this test alone, in a child process, leaves no scratch directory
+/// behind once the child exits.
+#[test]
+fn a_run_leaves_nothing_behind() {
+    const CHILD: &str = "PGRUST_AUTH_LEAVE_NOTHING_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_hba_content_locked("gone.conf", "local all all trust\n");
+        println!("scratch dir {}", scratch_root().display());
+        return;
+    }
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "tests::a_run_leaves_nothing_behind", "--nocapture"])
+        .env(CHILD, "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let dir = scratch_root_of(child.id());
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "child failed: {stdout}");
+    assert!(
+        stdout.contains(&format!("scratch dir {}", dir.display())),
+        "the child never made its scratch dir: {stdout}"
+    );
+    assert!(!dir.exists(), "{} left behind", dir.display());
+}
+
 // hba lines are process-global; every test holds GUC_LOCK across load + use.
 fn load_hba_content_locked(name: &str, content: &str) {
     install();
-    let dir = std::env::temp_dir().join(format!("pgrust_auth_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(name);
+    let path = scratch_root().join(name);
     std::fs::write(&path, content).unwrap();
     guc_tables::vars::HbaFileName.write(Some(path.to_string_lossy().into_owned()));
     assert!(hba_seams::load_hba::call());
@@ -163,7 +214,7 @@ fn trust_auth_unix_socket_end_to_end() {
     let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_hba_content_locked("pg_hba.conf", INITDB_DEFAULT_HBA);
 
-    let dir = std::env::temp_dir().join(format!("pgrust_auth_sock_{}", std::process::id()));
+    let dir = scratch_root().join("sock");
     std::fs::create_dir_all(&dir).unwrap();
     let dir_s = dir.to_str().unwrap().to_owned();
     let port_number: u16 = 45455;
@@ -229,7 +280,7 @@ fn auth_fatal_under_port_borrow_reaches_client() {
     let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_hba_content_locked("reject_e2e.conf", "local all all reject\n");
 
-    let dir = std::env::temp_dir().join(format!("pgrust_auth_fatal_{}", std::process::id()));
+    let dir = scratch_root().join("fatal");
     std::fs::create_dir_all(&dir).unwrap();
     let dir_s = dir.to_str().unwrap().to_owned();
     let port_number: u16 = 45456;
@@ -295,7 +346,8 @@ fn port_probes_do_not_panic_under_port_borrow() {
         g::SetMyProcPort(unix_port("alice", "postgres"));
         assert!(g::HaveMyProcPort());
         assert_eq!(g::TryWithMyProcPort(|p| p.user_name.clone()), Some(Some("alice".to_string())));
-        g::WithMyProcPort(|_| {
+        // the trunk's WithMyProcPort is a shared borrow; main's test is about the mutable section
+        g::WithMyProcPortMut(|_| {
             assert!(g::HaveMyProcPort());
             assert_eq!(g::TryWithMyProcPort(|p| p.user_name.clone()), None);
         });
@@ -523,7 +575,7 @@ struct SocketAuth {
 
 impl SocketAuth {
     fn listen(tag: &str, port_number: u16) -> (Self, String) {
-        let dir = std::env::temp_dir().join(format!("pgrust_auth_{tag}_{}", std::process::id()));
+        let dir = scratch_root().join(tag);
         std::fs::create_dir_all(&dir).unwrap();
         let dir_s = dir.to_str().unwrap().to_owned();
         let sock_path = format!("{dir_s}/.s.PGSQL.{port_number}");
@@ -823,7 +875,7 @@ impl TcpAuth {
 fn gss_bad_keytab_fails_after_reading_client_token() {
     setup_backend(4252);
     let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(e) = crate::gss_ffi::try_gss() {
+    if let Err(e) = be_gssapi_common::gss_ffi::try_gss() {
         eprintln!("SKIP gss_bad_keytab_fails_after_reading_client_token: {e}");
         return;
     }
@@ -866,17 +918,17 @@ fn interpret_ident_response_cases() {
     // RFC 1413 USERID happy path (the RFC's own example).
     assert_eq!(
         interpret_ident_response(b"6193, 23 : USERID : UNIX : stjohns\r\n").as_deref(),
-        Some("stjohns")
+        Some(&b"stjohns"[..])
     );
     // No blanks around the separators.
     assert_eq!(
         interpret_ident_response(b"123,456:USERID:OTHER:foo\r\n").as_deref(),
-        Some("foo")
+        Some(&b"foo"[..])
     );
     // User names keep interior blanks.
     assert_eq!(
         interpret_ident_response(b"123,456:USERID:UNIX:foo bar\r\n").as_deref(),
-        Some("foo bar")
+        Some(&b"foo bar"[..])
     );
     // ERROR responses carry no user name.
     assert_eq!(
@@ -901,13 +953,20 @@ fn interpret_ident_response_cases() {
         interpret_ident_response(b"123,456:USERID:UNIX:foo\0trailing\r\n"),
         None
     );
+    // The user name is the reply's bytes (auth.c:1590 copies them into a
+    // char buffer; check_usermap strcmp's them): a non-UTF-8 name survives
+    // untouched rather than becoming U+FFFD.
+    assert_eq!(
+        interpret_ident_response(b"123,456:USERID:UNIX:us\xffer\r\n").as_deref(),
+        Some(&b"us\xffer"[..])
+    );
     // User name is capped at IDENT_USERNAME_MAX bytes.
     let mut long = b"1,2:USERID:UNIX:".to_vec();
     long.extend(std::iter::repeat(b'a').take(IDENT_USERNAME_MAX + 50));
     long.extend(b"\r\n");
     let got = interpret_ident_response(&long).unwrap();
     assert_eq!(got.len(), IDENT_USERNAME_MAX);
-    assert!(got.bytes().all(|b| b == b'a'));
+    assert!(got.iter().all(|&b| b == b'a'));
 }
 
 // ---------------- PAM (mock libpam FFI layer) ----------------
@@ -1158,7 +1217,7 @@ pub(crate) mod ldap_fakes {
     use crate::ldapber::{
         ber_int, decode_int, tlv, BerReader, TAG_BIND_REQUEST, TAG_BIND_RESPONSE,
         TAG_ENUMERATED, TAG_INTEGER, TAG_OCTET_STRING, TAG_SEARCH_DONE, TAG_SEARCH_ENTRY,
-        TAG_SEARCH_REQUEST, TAG_SEQUENCE, TAG_UNBIND_REQUEST,
+        TAG_SEARCH_REFERENCE, TAG_SEARCH_REQUEST, TAG_SEQUENCE, TAG_UNBIND_REQUEST,
     };
 
     pub const STARTTLS_OID: &[u8] = b"1.3.6.1.4.1.1466.20037";
@@ -1304,7 +1363,7 @@ pub(crate) mod ldap_fakes {
         }
         b.sign(&key, MessageDigest::sha256()).unwrap();
         let cert = b.build();
-        let dir = std::env::temp_dir().join(format!("pgrust_auth_ldap_{tag}_{}", std::process::id()));
+        let dir = super::scratch_root().join(format!("ldap_{tag}"));
         std::fs::create_dir_all(&dir).unwrap();
         let cert_pem = dir.join("cert.pem");
         std::fs::write(&cert_pem, cert.to_pem().unwrap()).unwrap();
@@ -1403,6 +1462,11 @@ pub(crate) mod ldap_fakes {
     struct Users {
         entries: Vec<(String, String)>,
         anonymous_ok: bool,
+        // Search continuation references (SearchResultReference URIs) sent
+        // before searchResDone; with `serve_entries` false the server answers
+        // searches with the references only (the entries live elsewhere).
+        referrals: Vec<String>,
+        serve_entries: bool,
     }
 
     fn serve(tcp: TcpStream, mode: LdapMode, users: Arc<Users>, acceptor: Option<Arc<SslAcceptor>>) {
@@ -1442,7 +1506,7 @@ pub(crate) mod ldap_fakes {
                     let _ = s.write_all(&envelope(msgid, &ldap_result(TAG_BIND_RESPONSE, rc, "", &[])));
                 }
                 TAG_SEARCH_REQUEST => {
-                    for (dn, _) in &users.entries {
+                    for (dn, _) in users.entries.iter().filter(|_| users.serve_entries) {
                         let uid = dn.split(',').next().and_then(|a| a.strip_prefix("uid="));
                         if let Some(uid) = uid {
                             if contains(op, uid.as_bytes()) {
@@ -1451,6 +1515,13 @@ pub(crate) mod ldap_fakes {
                                 let _ = s.write_all(&envelope(msgid, &tlv(TAG_SEARCH_ENTRY, &e)));
                             }
                         }
+                    }
+                    if !users.referrals.is_empty() {
+                        let mut refs = Vec::new();
+                        for url in &users.referrals {
+                            refs.extend_from_slice(&tlv(TAG_OCTET_STRING, url.as_bytes()));
+                        }
+                        let _ = s.write_all(&envelope(msgid, &tlv(TAG_SEARCH_REFERENCE, &refs)));
                     }
                     let _ = s.write_all(&envelope(msgid, &ldap_result(TAG_SEARCH_DONE, 0, "", &[])));
                 }
@@ -1502,7 +1573,36 @@ pub(crate) mod ldap_fakes {
             anonymous_ok: bool,
             cert: Option<&TestCert>,
         ) -> FakeLdap {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            Self::start_referring(mode, users, anonymous_ok, cert, Vec::new(), true)
+        }
+
+        /// As `start`, but every search also returns `referrals` as a
+        /// SearchResultReference; `serve_entries` false withholds the entries
+        /// (the users still bind here, as a referring server's do in C).
+        pub fn start_referring(
+            mode: LdapMode,
+            users: Vec<(&str, &str)>,
+            anonymous_ok: bool,
+            cert: Option<&TestCert>,
+            referrals: Vec<String>,
+            serve_entries: bool,
+        ) -> FakeLdap {
+            Self::start_referring_on(0, mode, users, anonymous_ok, cert, referrals, serve_entries)
+        }
+
+        /// As `start_referring`, listening on `port` (0 = any free port) so a
+        /// reference can name the server itself.
+        #[allow(clippy::too_many_arguments)]
+        pub fn start_referring_on(
+            port: u16,
+            mode: LdapMode,
+            users: Vec<(&str, &str)>,
+            anonymous_ok: bool,
+            cert: Option<&TestCert>,
+            referrals: Vec<String>,
+            serve_entries: bool,
+        ) -> FakeLdap {
+            let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
             let port = listener.local_addr().unwrap().port();
             let acceptor = cert.map(|c| {
                 let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
@@ -1516,6 +1616,8 @@ pub(crate) mod ldap_fakes {
                     .map(|(d, p)| (d.to_string(), p.to_string()))
                     .collect(),
                 anonymous_ok,
+                referrals,
+                serve_entries,
             });
             std::thread::spawn(move || {
                 for conn in listener.incoming() {
@@ -1542,7 +1644,7 @@ mod ldap_witness {
     // ldap.conf the test wants (OpenLDAP init.c reads it after the system
     // file, so its TLS_* lines win), nothing else is inherited.
     fn ldap_conf(tag: &str, body: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("pgrust_auth_ldapconf_{}", std::process::id()));
+        let dir = super::scratch_root().join("ldapconf");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("{tag}.conf"));
         std::fs::write(&path, body).unwrap();
@@ -1652,6 +1754,24 @@ mod ldap_witness {
         assert_eq!(hit.unwrap().detail(), detail, "DETAIL of {message:?}");
     }
 
+    #[test]
+    fn ldap_unbracketed_ipv6_fails_initialization() {
+        setup_backend(4279);
+        let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_ldap_env(&ldap_conf("bare_ipv6", "# nothing\n"));
+        load_hba_content_locked(
+            "ldap_bare_ipv6.conf",
+            "local all all ldap ldapserver=::1 ldapport=1 ldapprefix=\"uid=\"\n",
+        );
+        let (outcome, captured, _) = run_ldap_auth("bare_ipv6", 45479, "alice", b"secret");
+        assert_failed_with(
+            &outcome,
+            &captured,
+            "could not initialize LDAP: Bad parameter to an ldap routine",
+            None,
+        );
+    }
+
     // auth.c:2255-2290 — no ldapserver: the base DN's trailing DC components
     // name the domain (ldap_dn2domain: "ou=people,dc=example,dc=test" ->
     // example.test), `_ldap._tcp.example.test` SRV records name the servers,
@@ -1729,6 +1849,75 @@ mod ldap_witness {
         );
         let (outcome, captured, fin) = run_ldap_auth("ldaps_sb", 45473, "alice", b"secret");
         assert_ok(&outcome, &captured, fin);
+    }
+
+    // libldap chases search continuation references by default
+    // (LDAP_OPT_REFERRALS on; auth.c never turns it off): the referring
+    // server answers the search with only a SearchResultReference, the
+    // client opens a fresh connection to the referenced URI, binds
+    // anonymously, re-runs the search there (URI DN + scope, the request's
+    // own filter), and the entry it finds is the one ldap_count_entries
+    // sees, so search+bind mode binds that DN on the original server. Before
+    // the port: TAG_SEARCH_REFERENCE was dropped and the login failed with
+    // "LDAP user \"alice\" does not exist".
+    #[test]
+    fn ldap_search_reference_is_chased_like_libldap() {
+        setup_backend(4297);
+        let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_ldap_env(&ldap_conf("ref", "# nothing\n"));
+        let referenced = FakeLdap::start(LdapMode::Plain, vec![(ALICE_DN, "secret")], true, None);
+        let referring = FakeLdap::start_referring(
+            LdapMode::Plain,
+            vec![(ALICE_DN, "secret")],
+            true,
+            None,
+            vec![format!("ldap://127.0.0.1:{}/dc=example,dc=test??sub", referenced.port)],
+            false,
+        );
+        load_hba_content_locked(
+            "ldap_ref.conf",
+            &format!(
+                "local all all ldap ldapserver=127.0.0.1 ldapport={} ldapbasedn=\"dc=example,dc=test\" ldapsearchattribute=uid\n",
+                referring.port
+            ),
+        );
+        let (outcome, captured, fin) = run_ldap_auth("ldap_ref", 45497, "alice", b"secret");
+        assert_ok(&outcome, &captured, fin);
+    }
+
+    // A reference back to the server that issued it is chased once and then
+    // recognised (request.c "already been here"), so the search terminates
+    // with the entries it actually produced: none.
+    #[test]
+    fn ldap_self_reference_terminates_the_search() {
+        setup_backend(4298);
+        let _g = GUC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_ldap_env(&ldap_conf("selfref", "# nothing\n"));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let _srv = FakeLdap::start_referring_on(
+            port,
+            LdapMode::Plain,
+            vec![(ALICE_DN, "secret")],
+            true,
+            None,
+            vec![format!("ldap://127.0.0.1:{port}/dc=example,dc=test??sub")],
+            false,
+        );
+        load_hba_content_locked(
+            "ldap_selfref.conf",
+            &format!(
+                "local all all ldap ldapserver=127.0.0.1 ldapport={port} ldapbasedn=\"dc=example,dc=test\" ldapsearchattribute=uid\n"
+            ),
+        );
+        let (outcome, captured, _) = run_ldap_auth("ldap_selfref", 45498, "alice", b"secret");
+        assert_failed_with(
+            &outcome,
+            &captured,
+            "LDAP user \"alice\" does not exist",
+            Some("LDAP search for filter \"(uid=alice)\" on server \"127.0.0.1\" returned no entries."),
+        );
     }
 
     // TLS_REQCERT demand (the OpenLDAP default) with no trust anchor for the

@@ -49,7 +49,7 @@ seam_core::tap!(
         ok: bool,
         source_text: &'a str,
         qc: Option<&'a QueryCompletion>,
-    )
+    ) -> PgResult<()>
 );
 
 // C's hookable entry; no plugin surface exists, so this IS standard_ProcessUtility.
@@ -75,19 +75,32 @@ pub fn ProcessUtility<'p, 'a, 's, 'd, 'q, 'mcx>(
         .as_ref()
         .is_none_or(|qc| qc.commandTag == types_portal::CMDTAG_UNKNOWN));
     let mut qc = qc;
-    let r = standard_ProcessUtility(
-        mcx,
-        pstmt,
-        source_text,
-        read_only_tree,
-        context,
-        params,
-        query_env,
-        dest,
-        qc.as_deref_mut(),
-    );
-    tap_process_utility_leave::call_if(|f| f(r.is_ok(), source_text, qc.as_deref()));
-    r
+    let mut run = || {
+        standard_ProcessUtility(
+            mcx,
+            pstmt,
+            source_text,
+            read_only_tree,
+            context,
+            params,
+            query_env,
+            dest,
+            qc.as_deref_mut(),
+        )
+    };
+    let r = if tap_process_utility_leave::is_installed() {
+        // unwind-ok: stmt-boundary — PG_FINALLY: the leave tap runs, then the unwind resumes
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|p| {
+            let _ = tap_process_utility_leave::call_if_or(Ok(()), |f| f(false, source_text, None));
+            std::panic::resume_unwind(p)
+        })
+    } else {
+        run()
+    };
+    let leave =
+        tap_process_utility_leave::call_if_or(Ok(()), |f| f(r.is_ok(), source_text, qc.as_deref()));
+    r?;
+    leave
 }
 
 #[cold]
@@ -431,7 +444,10 @@ fn dispatch_switch<'mcx>(
                     &types_nodes::parsenodes::AlterDatabaseStmt<'mcx>,
                 >(stmt)
             };
-            dbcommands::AlterDatabase(mcx, stmt, is_top_level)?;
+            let mut pstate = parser_small1::make_parsestate(mcx, None);
+            pstate.p_sourcetext = Some(source_text.as_bytes());
+            dbcommands::AlterDatabase(mcx, Some(&pstate), stmt, is_top_level)?;
+            parser_small1::free_parsestate(pstate)?;
         }
         T_AlterDatabaseRefreshCollStmt => {
             let stmt = parsetree
@@ -891,6 +907,7 @@ fn slow_switch<'mcx>(
                             relid,
                             toast_options.as_deref(),
                         )?;
+                        pgrc_front::ensure_companions(mcx, relid)?;
                     }
                     T_CreateForeignTableStmt => {
                         let cstmt = stmt
@@ -1234,8 +1251,8 @@ fn slow_switch<'mcx>(
             // C: commandCollected = true — each generated CREATE FOREIGN TABLE
             // collects itself through the recursive ProcessUtility call
             // (utility.c:1619).
-            let commands = foreigncmds::ImportForeignSchema(mcx, stmt)?;
-            exec_import_foreign_schema_commands(mcx, stmt, &commands)?;
+            let (fdwname, commands) = foreigncmds::ImportForeignSchema(mcx, stmt)?;
+            exec_import_foreign_schema_commands(mcx, stmt, fdwname, &commands)?;
             Ok(None)
         }
 
@@ -1730,8 +1747,12 @@ fn slow_switch<'mcx>(
             let stmt = stmt_node
                 .as_variant::<types_nodes::rawnodes::CreateExtensionStmt>()
                 .expect("CreateExtensionStmt");
-            // C: address = CreateExtension (extension.c).
-            let address = extension::CreateExtension(mcx, stmt)?;
+            // utility.c:1578 CreateExtension(pstate, stmt): errorConflictingDefElem
+            // positions its cursor through pstate.
+            let mut pstate = parser_small1::make_parsestate(mcx, None);
+            pstate.p_sourcetext = Some(source_text.as_bytes());
+            let address = extension::CreateExtension(mcx, Some(&pstate), stmt)?;
+            parser_small1::free_parsestate(pstate)?;
             Ok(Some(address))
         }
         T_AlterExtensionStmt => {
@@ -1740,8 +1761,11 @@ fn slow_switch<'mcx>(
             let stmt = stmt_node
                 .as_variant::<types_nodes::rawnodes::AlterExtensionStmt>()
                 .expect("AlterExtensionStmt");
-            // C: address = ExecAlterExtensionStmt (extension.c).
-            let address = extension::ExecAlterExtensionStmt(mcx, stmt)?;
+            // utility.c:1583 ExecAlterExtensionStmt(pstate, stmt).
+            let mut pstate = parser_small1::make_parsestate(mcx, None);
+            pstate.p_sourcetext = Some(source_text.as_bytes());
+            let address = extension::ExecAlterExtensionStmt(mcx, Some(&pstate), stmt)?;
+            parser_small1::free_parsestate(pstate)?;
             Ok(Some(address))
         }
         T_AlterExtensionContentsStmt => {
@@ -1912,14 +1936,34 @@ const NAMESPACE_RELATION_ID: types_core::Oid = 2615;
 
 // ImportForeignSchema's back half (foreigncmds.c:1529-1603): each generated
 // command runs as a subcommand, skipping analysis/rewrite/planning as C does.
-// C overwrites relation->schemaname with local_schema post-parse so the
-// FDW-returned command text cannot redirect the object elsewhere; we do the
-// same in place through the just-parsed node (see the loop below).
+// As C, relation->schemaname is overwritten with local_schema post-parse so
+// FDW-returned command text cannot redirect the object elsewhere.
+// foreigncmds.c:1558 pg_parse_query(cmd): the PARSER STATISTICS bracket of
+// postgres.c:610-616 wraps every FDW-generated command.
+pub(crate) fn pg_parse_import_command<'mcx>(
+    mcx: Mcx<'mcx>,
+    cmd: &str,
+) -> PgResult<::mcx::PgVec<'mcx, types_nodes::rawnodes::RawStmt<'mcx>>> {
+    if guc_tables::backing::log_parser_stats() {
+        postgres_seams::reset_usage::call();
+    }
+    let raw_parsetree_list = parser_seams::raw_parser::call(
+        mcx,
+        cmd,
+        parser_seams::RawParseMode::RAW_PARSE_DEFAULT,
+    )?;
+    if guc_tables::backing::log_parser_stats() {
+        postgres_seams::show_usage::call("PARSER STATISTICS")?;
+    }
+    Ok(raw_parsetree_list)
+}
+
 #[cold]
 #[inline(never)]
 fn exec_import_foreign_schema_commands<'mcx>(
     mcx: Mcx<'mcx>,
     stmt: &types_nodes::rawnodes::ImportForeignSchemaStmt<'mcx>,
+    fdwname: &str,
     commands: &[&str],
 ) -> PgResult<()> {
     let mut dest = tcop_dest::CreateDestReceiver(types_dest::CommandDest::None);
@@ -1928,20 +1972,16 @@ fn exec_import_foreign_schema_commands<'mcx>(
         // error_context_stack for everything this command raises (parse
         // included); popped when `errctx` drops (:1603).
         let errctx = foreigncmds::ImportErrorContext::push(cmd);
-        let raw_parsetree_list = parser_seams::raw_parser::call(
-            mcx,
-            cmd,
-            parser_seams::RawParseMode::RAW_PARSE_DEFAULT,
-        )
-        .map_err(|e| errctx.transpose(e))?;
+        let raw_parsetree_list =
+            pg_parse_import_command(mcx, cmd).map_err(|e| errctx.transpose(e))?;
         for rs in raw_parsetree_list.iter() {
             let node = rs.stmt.expect("raw parse tree");
             let Some(cstmt) =
                 node.as_variant::<types_nodes::rawnodes::CreateForeignTableStmt>()
             else {
                 return Err(Box::new(types_error::PgError::error(format!(
-                    "foreign-data wrapper returned incorrect statement type {:?}",
-                    node.node_tag()
+                    "foreign-data wrapper \"{fdwname}\" returned incorrect statement type {}",
+                    node.node_tag() as u16
                 ))));
             };
             let relation = cstmt
@@ -2472,9 +2512,8 @@ fn exec_alter_table_stmt<'mcx>(
         let tag = CreateCommandTag(parsetree);
         event_trigger::EventTriggerAlterTableStart(tag);
         event_trigger::EventTriggerAlterTableRelid(relid);
-        let res = tablecmds::AlterTable(mcx, relid, lockmode, stmt, source_text, tag);
+        tablecmds::AlterTable(mcx, relid, lockmode, stmt, source_text, tag)?;
         event_trigger::EventTriggerAlterTableEnd();
-        res?;
     } else {
         elog_seams::ereport_msg::call(
             types_error::NOTICE,

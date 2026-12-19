@@ -166,7 +166,7 @@ pub fn format_type_extended(
                 // get_namespace_name_or_temp (lsyscache.c) over the two
                 // seams; lsyscache deps this crate so a direct dep cycles.
                 if namespace_seams::is_temp_namespace::call(t.typnamespace) {
-                    quoted.push_str("pg_temp");
+                    quoted.push_str(&quote_identifier("pg_temp"));
                 } else {
                     let nsp = syscache_seams::pg_namespace_nspname::call(t.typnamespace)?
                         .ok_or_else(|| type_lookup_failed(named_oid))?;
@@ -280,7 +280,8 @@ pub fn quote_identifier_bytes(ident: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if safe {
         return std::borrow::Cow::Borrowed(ident);
     }
-    let mut quoted = Vec::with_capacity(ident.len() + nquotes + 2);
+    let mut quoted = Vec::new();
+    let _ = quoted.try_reserve(ident.len() + nquotes + 2);
     quoted.push(b'"');
     for &b in ident {
         if b == b'"' {

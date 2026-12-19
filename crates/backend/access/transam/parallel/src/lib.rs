@@ -17,8 +17,8 @@ use types_core::{
     CommandId, InvalidOid, Oid, ProcNumber, SubTransactionId, TimestampTz, XLogRecPtr,
 };
 use types_error::{
-    ErrorLocation, PgError, PgResult, ERRCODE_ADMIN_SHUTDOWN, ERRCODE_FEATURE_NOT_SUPPORTED,
-    ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, FATAL, WARNING,
+    ErrorLevel, ErrorLocation, PgError, PgResult, DEBUG1, ERRCODE_ADMIN_SHUTDOWN,
+    ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE, ERROR, FATAL, WARNING,
 };
 use types_storage::RelFileLocator;
 
@@ -49,6 +49,7 @@ fn loc(line: i32, func: &'static str) -> ErrorLocation {
 // C's error rings are PARALLEL_ERROR_QUEUE_SIZE (16384) bytes; the typed
 // channel bounds by message count instead.
 const PARALLEL_ERROR_QUEUE_MSGS: usize = 64;
+const WAIT_EVENT_MESSAGE_QUEUE_PUT_MESSAGE: u32 = 0x0800_0000 + 34;
 
 pub type ParallelWorkerEntry = fn(&ParallelShared) -> PgResult<()>;
 
@@ -239,6 +240,8 @@ pub struct ParallelContext {
     nknown_attached_workers: i32,
     shared: Option<Arc<ParallelShared>>,
     shared_key: Option<u64>,
+    // parallel.c:195 pcxt->error_context_stack.
+    error_context_mark: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,7 +294,6 @@ pgsync::process_global! {
 
 const UNPORTED_INTERNAL_WORKERS: &[&str] = &[
     "ParallelQueryMain",
-    "_bt_parallel_build_main",
     "_brin_parallel_build_main",
     "_gin_parallel_build_main",
 ];
@@ -355,9 +357,10 @@ fn LookupParallelWorkerFunction(library_name: &str, function_name: &str) -> PgRe
     if UNPORTED_INTERNAL_WORKERS.contains(&function_name) {
         // parallel.c:1660 finds these in InternalParallelWorkers[] and runs
         // them; the ported gangs register their own entrypoints (nbtsort
-        // pool main, ParallelQueryMain) and brin/gin builds run serial, so a
-        // request for the C name is an unported feature: a typed refusal
-        // with the C-shaped error surface, never a panic.
+        // pool main), brin/gin builds run serial and ParallelQueryMain left
+        // with the row executor, so a request for the C name is an unported
+        // feature: a typed refusal with the C-shaped error surface, never a
+        // panic.
         return Err(ereport(ERROR)
             .errcode(ERRCODE_FEATURE_NOT_SUPPORTED)
             .errmsg(format!("parallel worker function \"{function_name}\" is not supported"))
@@ -412,6 +415,7 @@ pub fn CreateParallelContext(
             nknown_attached_workers: 0,
             shared: None,
             shared_key: None,
+            error_context_mark: elog::context_stack_mark(),
         })
     });
     PCXT_COUNT.with(|c| c.set(c.get() + 1));
@@ -444,13 +448,13 @@ pub fn InitializeParallelDSM(id: ParallelContextId) -> PgResult<()> {
     let (temp_ns, temp_toast_ns) = catalog_namespace::GetTempNamespaceState();
 
     let tstate = {
-        let mut buf = vec![0u8; xact::EstimateTransactionStateSpace()];
+        let mut buf = ::mcx::std_vec_from_elem("ParallelContext", 0u8, xact::EstimateTransactionStateSpace())?;
         let n = xact::SerializeTransactionState(&mut buf)?;
         buf.truncate(n);
         buf
     };
     let clientconninfo = {
-        let mut buf = vec![0u8; miscinit::EstimateClientConnectionInfoSpace()];
+        let mut buf = ::mcx::std_vec_from_elem("ParallelContext", 0u8, miscinit::EstimateClientConnectionInfoSpace())?;
         miscinit::SerializeClientConnectionInfo(&mut buf);
         buf
     };
@@ -461,9 +465,9 @@ pub fn InitializeParallelDSM(id: ParallelContextId) -> PgResult<()> {
         None
     };
 
-    let mut error_senders = Vec::with_capacity(nworkers.max(0) as usize);
-    let mut receivers = Vec::with_capacity(nworkers.max(0) as usize);
-    let mut worker_attached = Vec::with_capacity(nworkers.max(0) as usize);
+    let mut error_senders = ::mcx::std_vec_with_capacity("ParallelContext", nworkers.max(0) as usize)?;
+    let mut receivers = ::mcx::std_vec_with_capacity("ParallelContext", nworkers.max(0) as usize)?;
+    let mut worker_attached = ::mcx::std_vec_with_capacity("ParallelContext", nworkers.max(0) as usize)?;
     for _ in 0..nworkers {
         let (tx, rx) = pgsync::mailbox(Some(PARALLEL_ERROR_QUEUE_MSGS));
         error_senders.push(Mutex::new(Some(tx)));
@@ -592,13 +596,13 @@ pub fn statement_task_shared(
     let (temp_ns, temp_toast_ns) = catalog_namespace::GetTempNamespaceState();
 
     let tstate = {
-        let mut buf = vec![0u8; xact::EstimateTransactionStateSpace()];
+        let mut buf = ::mcx::std_vec_from_elem("ParallelContext", 0u8, xact::EstimateTransactionStateSpace())?;
         let n = xact::SerializeTransactionState(&mut buf)?;
         buf.truncate(n);
         buf
     };
     let clientconninfo = {
-        let mut buf = vec![0u8; miscinit::EstimateClientConnectionInfoSpace()];
+        let mut buf = ::mcx::std_vec_from_elem("ParallelContext", 0u8, miscinit::EstimateClientConnectionInfoSpace())?;
         miscinit::SerializeClientConnectionInfo(&mut buf);
         buf
     };
@@ -926,11 +930,16 @@ pub fn LaunchParallelWorkers(id: ParallelContextId) -> PgResult<i32> {
             }
         }
     }
-    with_pcxt(id, |p| {
+    with_pcxt(id, |p| -> PgResult<()> {
         p.nworkers_launched = launched;
-        p.known_attached_workers = vec![false; p.nworkers_to_launch as usize];
+        p.known_attached_workers = ::mcx::std_vec_from_elem(
+            "ParallelContext",
+            false,
+            p.nworkers_to_launch as usize,
+        )?;
         p.nknown_attached_workers = 0;
-    });
+        Ok(())
+    })?;
     gtrace("l.launch.end");
     Ok(launched)
 }
@@ -1309,13 +1318,18 @@ fn process_parallel_messages_guts() -> PgResult<()> {
                                     // justification for suicide (C 1167).
                                     e.level = ERROR;
                                 }
-                                append_parallel_worker_context(&mut e);
+                                prepare_relayed_worker_report(&mut e);
+                                elog::apply_emit_context_callbacks_below(
+                                    &mut e,
+                                    with_pcxt(id, |p| p.error_context_mark),
+                                );
+                                e.context_abandoned = true;
                                 return Err(e);
                             }
-                            WorkerMessage::Notice(mut e) => {
-                                append_parallel_worker_context(&mut e);
-                                elog::emit_error_report_for(&e);
-                            }
+                            WorkerMessage::Notice(e) => emit_relayed_worker_notice(
+                                e,
+                                with_pcxt(id, |p| p.error_context_mark),
+                            ),
                             WorkerMessage::Progress { index, incr } => {
                                 backend_progress::pgstat_progress_incr_param(
                                     index as usize,
@@ -1344,7 +1358,96 @@ fn process_parallel_messages_guts() -> PgResult<()> {
 
 const DEBUG_PARALLEL_REGRESS: i32 = 2;
 
-fn append_parallel_worker_context(e: &mut PgError) {
+// pqmq.c:242-250: the wire form carries only "DEBUG", so every relayed
+// DEBUG report reaches the leader's thresholds as DEBUG1.
+fn relayed_notice_level(level: ErrorLevel) -> ErrorLevel {
+    if level <= DEBUG1 { DEBUG1 } else { level }
+}
+
+/// parallel.c:1180-1200: re-thrown under the context stack saved when the
+/// parallel context was created (`context_mark`).
+pub fn emit_relayed_worker_notice(mut e: Box<PgError>, context_mark: u64) {
+    e.level = relayed_notice_level(e.level);
+    prepare_relayed_worker_report(&mut e);
+    elog::apply_emit_context_callbacks_below(&mut e, context_mark);
+    elog::emit_error_report_for(&e);
+}
+
+/// A pool helper thread's client-bound reports below ERROR, captured as C's
+/// pq_redirect_to_shm_mq captures a worker's, for the parked leader to
+/// re-emit: helpers have no leader message queue of their own.
+pub struct PoolNoticeRelay(Arc<Mutex<Vec<Box<PgError>>>>, u64);
+
+impl Default for PoolNoticeRelay {
+    fn default() -> Self {
+        PoolNoticeRelay(Arc::default(), elog::context_stack_mark())
+    }
+}
+
+struct RelayScope {
+    prev_dest: types_dest::CommandDest,
+    prev_redirect: Option<elog::FrontendRedirect>,
+}
+
+impl Drop for RelayScope {
+    fn drop(&mut self) {
+        elog::set_frontend_redirect(self.prev_redirect.take());
+        elog::config::set_where_to_send_output(self.prev_dest);
+    }
+}
+
+impl PoolNoticeRelay {
+    pub fn capture<T>(&self, f: impl FnOnce() -> T) -> T {
+        let q = Arc::clone(&self.0);
+        let prev_dest = elog::config::where_to_send_output();
+        elog::config::set_where_to_send_output(types_dest::CommandDest::Remote);
+        let prev_redirect = elog::set_frontend_redirect(Some(Box::new(move |e: &PgError| {
+            if e.level < ERROR {
+                q.lock().unwrap_or_else(|p| p.into_inner()).push(Box::new(e.clone()));
+            }
+        })));
+        let _scope = RelayScope { prev_dest, prev_redirect };
+        f()
+    }
+
+    fn take(&self) -> Vec<Box<PgError>> {
+        core::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// HandleParallelMessage's relay of a launched worker's notices.
+    pub fn emit_as_worker_reports(&self) {
+        for e in self.take() {
+            emit_relayed_worker_notice(e, self.1);
+        }
+    }
+
+    /// The helper did work C's leader does itself (the morselized heap
+    /// scan): the report is the leader's own, at its own level; the helper
+    /// already wrote the server log.
+    pub fn emit_as_leader_reports(&self) {
+        for mut e in self.take() {
+            e.output_to_server = Some(false);
+            e.output_to_client = Some(elog::should_output_to_client(e.level));
+            elog::emit_error_report_for(&e);
+        }
+    }
+}
+
+/// HandleParallelMessage's shaping of a worker ERROR (level clamp and the
+/// "parallel worker" context line) for one that reaches the leader through
+/// a pool pass's error slot instead of the error queue.
+pub fn mark_pool_worker_error(e: &mut PgError) {
+    if e.level > ERROR {
+        e.level = ERROR;
+    }
+    if guc_tables::vars::debug_parallel_query.read() != DEBUG_PARALLEL_REGRESS {
+        e.add_context_line("parallel worker");
+    }
+}
+
+fn prepare_relayed_worker_report(e: &mut PgError) {
+    e.output_to_server = Some(elog::should_output_to_server(e.level));
+    e.output_to_client = Some(elog::should_output_to_client(e.level));
     if guc_tables::vars::debug_parallel_query.read() != DEBUG_PARALLEL_REGRESS {
         e.add_context_line("parallel worker");
     }
@@ -1380,7 +1483,7 @@ pub fn parallel_worker_report_progress(index: i32, incr: i64) {
         let Some(sender) = slot.as_ref() else {
             return None;
         };
-        let _ = sender.send(WorkerMessage::Progress { index, incr });
+        send_to_leader(sender, WorkerMessage::Progress { index, incr });
         MY_WORKER_SHARED.with(|s| {
             s.borrow().as_ref().map(|sh| {
                 (sh.parallel_leader_pid, sh.parallel_leader_proc_number)
@@ -1397,6 +1500,19 @@ pub fn parallel_worker_report_progress(index: i32, incr: i64) {
     );
 }
 
+// pqmq.c:184-187: a full leader queue is waited out on MyLatch with
+// CHECK_FOR_INTERRUPTS after each wake. These sites cannot return an error,
+// so the wait probes what ProcessInterrupts would act on, drops the message
+// (C's longjmp loses it too) and leaves the bits for the next CFI to raise.
+fn send_to_leader(sender: &MailboxSender<WorkerMessage>, msg: WorkerMessage) {
+    let _ = latch::mailbox_send_on_my_latch(sender, msg, WAIT_EVENT_MESSAGE_QUEUE_PUT_MESSAGE, || {
+        if g::InterruptPending() && g::InterruptHoldoffCount() == 0 && g::CritSectionCount() == 0 {
+            return Err(Box::new(PgError::error("interrupt pending during parallel message send")));
+        }
+        Ok(())
+    });
+}
+
 fn take_my_error_sender(shared: &ParallelShared, worker_number: i32) -> MailboxSender<WorkerMessage> {
     let mut slot = shared.error_senders[worker_number as usize]
         .lock()
@@ -1410,23 +1526,37 @@ fn parallel_worker_main_thunk(main_arg: u64) -> PgResult<()> {
 
 // parallel.c:115/121: ParallelWorkerNumber and InitializingParallelWorker
 // are process globals that die with the worker process. A pgrust worker
-// thread outlives its task (wretain / standing pools), so ParallelWorkerMain
-// holds one of these and both are restored on EVERY exit of it — return,
-// Err, and the proc_exit / FATAL unwinds — or the next task on this thread
-// would still answer IsParallelWorker() / InitializingParallelWorker().
+// thread outlives its task (wretain / standing pools), so both are restored
+// when the task ends: on a clean return by the guard, and on an Err or exit
+// unwind by an on_proc_exit callback, after the exit callbacks have aborted
+// the transaction under the worker's identity (ReleasePredicateLocks must
+// take the worker arm, or it dooms the leader's SERIALIZABLEXACT).
 // (Module-level, not nested in the fn: scripts/check-unwind-policy.sh keys
 // its catch_unwind allowlist on the innermost enclosing `fn`.)
-struct WorkerIdentityReset;
+struct WorkerIdentityReset {
+    armed: bool,
+}
 impl Drop for WorkerIdentityReset {
     fn drop(&mut self) {
-        PARALLEL_WORKER_NUMBER.with(|c| c.set(-1));
-        init_small::globals::SetParallelLeaderProcNumber(types_core::INVALID_PROC_NUMBER);
-        INITIALIZING_PARALLEL_WORKER.with(|c| c.set(false));
+        if self.armed {
+            reset_worker_identity();
+        }
     }
 }
 
+fn reset_worker_identity() {
+    PARALLEL_WORKER_NUMBER.with(|c| c.set(-1));
+    init_small::globals::SetParallelLeaderProcNumber(types_core::INVALID_PROC_NUMBER);
+    INITIALIZING_PARALLEL_WORKER.with(|c| c.set(false));
+}
+
+fn reset_worker_identity_at_exit(_code: i32, _arg: usize) {
+    reset_worker_identity();
+}
+
 pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
-    let _identity_reset = WorkerIdentityReset;
+    let mut identity_reset = WorkerIdentityReset { armed: true };
+    ipc::on_proc_exit(reset_worker_identity_at_exit, 0);
     INITIALIZING_PARALLEL_WORKER.with(|c| c.set(true));
 
     let entry = bgworker::MyBgworkerEntry().expect("ParallelWorkerMain without bgworker entry");
@@ -1479,7 +1609,7 @@ pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
         } else {
             WorkerMessage::Notice(Box::new(e.clone()))
         };
-        let _ = notice_sender.send(msg);
+        send_to_leader(&notice_sender, msg);
         procsignal::SendProcSignal(
             leader_pid,
             types_storage::storage::ProcSignalReason::PROCSIG_PARALLEL_MESSAGE,
@@ -1502,12 +1632,10 @@ pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
         // ERROR would resurrect the exit this thread is committed to (the
         // deferred callback drain runs at the thread top). The FATAL report
         // already reached the leader through the redirect above; tell the
-        // leader we are gone and keep unwinding.
-        Err(payload)
-            if payload.is::<ipc::ProcExitThread>()
-                || payload.is::<types_error::PanicExitThread>()
-                || payload.is::<ipc::KilledBySignal>() =>
-        {
+        // leader we are gone and keep unwinding. D2933: a plain panic is C's
+        // abort() in the worker, the same road as a PANIC (the leader hears
+        // we are gone; the thread dies as crashed, the crash restart follows).
+        Err(payload) if !crate::standing::is_structured_error(&*payload) => {
             MY_PROGRESS_SENDER.with(|c| *c.borrow_mut() = None);
             drop(sender);
             procsignal::SendProcSignal(
@@ -1516,18 +1644,12 @@ pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
                 shared.parallel_leader_proc_number,
             );
             MY_WORKER_SHARED.with(|s| *s.borrow_mut() = None);
-            std::panic::resume_unwind(payload);
+            identity_reset.armed = false;
+            crate::standing::resume_exit_or_abort(payload);
         }
         Err(payload) => match types_error::pg_error_from_panic(payload) {
             Ok(e) => Err(Box::new(e)),
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| payload.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "parallel worker panicked".to_string());
-                Err(Box::new(PgError::error(msg)))
-            }
+            Err(payload) => crate::standing::resume_exit_or_abort(payload),
         },
     };
 
@@ -1539,6 +1661,7 @@ pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
         }
         Err(e) => {
             let _ = sender.send(WorkerMessage::Error(Box::new((*e).clone())));
+            identity_reset.armed = false;
             Err(e)
         }
     };
@@ -1562,12 +1685,10 @@ pub fn ParallelWorkerMain(main_arg: u64) -> PgResult<()> {
             })) {
                 // Exit-committed unwinds (proc_exit / PANIC / crash-
                 // injected SIGKILL) keep unwinding — a park hook must not
-                // leave a dying thread alive in the pool.
-                if payload.is::<ipc::ProcExitThread>()
-                    || payload.is::<types_error::PanicExitThread>()
-                    || payload.is::<ipc::KilledBySignal>()
-                {
-                    std::panic::resume_unwind(payload);
+                // leave a dying thread alive in the pool. D2933: a plain
+                // panic is C's abort() (crash restart), never swallowed.
+                if !crate::standing::is_structured_error(&*payload) {
+                    crate::standing::resume_exit_or_abort(payload);
                 }
             }
         }
@@ -1624,6 +1745,9 @@ fn parallel_worker_body(shared: &Arc<ParallelShared>, _worker_number: i32) -> Pg
     }
 
     xact::SetParallelStartTimestamps(shared.xact_ts, shared.stmt_ts);
+    // G1-A: a launched worker's memory is its leader's statement's
+    let leader = memledger::charge::context_of(query_task_guard::leader_account(shared)).0;
+    let _account = memledger::charge::enter_as(leader);
 
     let entrypt = LookupParallelWorkerFunction(&shared.library_name, &shared.function_name)?;
 
@@ -1635,6 +1759,10 @@ fn parallel_worker_body(shared: &Arc<ParallelShared>, _worker_number: i32) -> Pg
     // InitPostgres for a database-less worker; our InitPostgres has no such
     // arm yet, so InvalidOid (the substrate e2e) skips the connect step.
     if shared.database_id != InvalidOid {
+        if init_small::wretain::warm_claim() && init_small::wretain::caches_tainted() {
+            inval::local::InvalidateSystemCaches()?;
+            init_small::wretain::clear_caches_taint();
+        }
         gtrace("w.conn.begin");
         bgworker::BackgroundWorkerInitializeConnectionByOid(
             shared.database_id,
@@ -1735,6 +1863,7 @@ fn parallel_worker_body(shared: &Arc<ParallelShared>, _worker_number: i32) -> Pg
     // before applying the new leader's pin.
     if init_small::wretain::warm_claim() {
         guc::store::reset_store_to_process_base();
+        pseudorandomfuncs::reset_seed_for_new_backend();
     }
     let _guc_binding = if let Some(pin) = shared.guc_pin.as_ref() {
         // Pin bind: leader-validated values + extras, assign hooks fire,
@@ -1742,7 +1871,7 @@ fn parallel_worker_body(shared: &Arc<ParallelShared>, _worker_number: i32) -> Pg
         // parity across the whole parallel query).
         Some(guc::layers::bind_query_pin(pin)?)
     } else {
-        guc::store::restore_nondefault_variables(&shared.guc_state)?;
+        guc::store::restore_guc_state(&shared.guc_state)?;
         None
     };
     gtrace("w.guc.done");
@@ -1796,5 +1925,8 @@ pub fn init_seams() {
     parallel_seams::parallel_worker_report_last_rec_end::set(ParallelWorkerReportLastRecEnd);
     parallel_seams::handle_parallel_message_interrupt::set(HandleParallelMessageInterrupt);
     parallel_seams::parallel_worker_report_progress::set(parallel_worker_report_progress);
+    parallel_seams::parallel_worker_has_leader_channel::set(|| {
+        MY_PROGRESS_SENDER.with(|c| c.borrow().is_some())
+    });
     parallel_seams::process_parallel_messages::set(ProcessParallelMessages);
 }

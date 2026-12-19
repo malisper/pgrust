@@ -206,7 +206,7 @@ pub(crate) fn patternsel_common<'mcx>(
                 selec = heursel;
             } else {
                 let hist_weight = hist_size as f64 / 100.0;
-                selec = selec * hist_weight + heursel * (1.0 - hist_weight);
+                selec = crate::fma_sites::hist_blend(selec, hist_weight, heursel);
             }
         }
 
@@ -216,8 +216,7 @@ pub(crate) fn patternsel_common<'mcx>(
             run, &vardata, &mut opproc, collation, constval, true,
         )?;
 
-        selec *= 1.0 - nullfrac - sumcommon;
-        selec += mcv_selec;
+        selec = crate::fma_sites::mcv_merge(selec, nullfrac, sumcommon, mcv_selec);
         result = selec;
     }
 

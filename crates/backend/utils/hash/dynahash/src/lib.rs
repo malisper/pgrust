@@ -9,7 +9,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicI32, Ordering};
 
 use ::elog::elog;
-use ::mcx::{Allocator, MemoryContext};
+use ::mcx::{add_size, mul_size, Allocator, MemoryContext};
 use ::types_core::Size;
 use ::types_error::{
     PgError, ERRCODE_FEATURE_NOT_SUPPORTED, ERRCODE_OUT_OF_MEMORY, FATAL, PANIC, WARNING,
@@ -428,16 +428,7 @@ unsafe fn hash_create_in(
 
     if (flags & HASH_SHARED_MEM != 0) || nelem < (*hctl).nelem_alloc as i64 {
         let freelist_partitions = if IS_PARTITIONED(hctl) { NUM_FREELISTS as i32 } else { 1 };
-        let nelem_i = nelem as i32;
-        let mut nelem_alloc = nelem_i / freelist_partitions;
-        if nelem_alloc <= 0 {
-            nelem_alloc = 1;
-        }
-        let nelem_alloc_first = if nelem_alloc * freelist_partitions < nelem_i {
-            nelem_i - nelem_alloc * (freelist_partitions - 1)
-        } else {
-            nelem_alloc
-        };
+        let (nelem_alloc_first, nelem_alloc) = freelist_shares(nelem, freelist_partitions);
 
         for i in 0..freelist_partitions {
             let temp = if i == 0 { nelem_alloc_first } else { nelem_alloc };
@@ -452,6 +443,21 @@ unsafe fn hash_create_in(
     }
 
     Ok(hashp)
+}
+
+// dynahash.c:596-608: `int nelem_alloc = nelem / freelist_partitions` divides
+// the long before narrowing; freeList[0] takes the remainder.
+fn freelist_shares(nelem: i64, freelist_partitions: i32) -> (i32, i32) {
+    let mut nelem_alloc = (nelem / freelist_partitions as i64) as i32;
+    if nelem_alloc <= 0 {
+        nelem_alloc = 1;
+    }
+    let nelem_alloc_first = if (nelem_alloc as i64) * (freelist_partitions as i64) < nelem {
+        (nelem - (nelem_alloc as i64) * (freelist_partitions as i64 - 1)) as i32
+    } else {
+        nelem_alloc
+    };
+    (nelem_alloc_first, nelem_alloc)
 }
 
 fn htab_zeroed() -> HTAB {
@@ -554,7 +560,7 @@ unsafe fn init_htab(hashp: *mut HTAB, nelem: i64) -> bool {
     true
 }
 
-pub fn hash_estimate_size(num_entries: i64, entrysize: Size) -> Size {
+pub fn hash_estimate_size(num_entries: i64, entrysize: Size) -> PgResult<Size> {
     let n_buckets = next_pow2_long(num_entries);
     let n_segments = next_pow2_long((n_buckets - 1) / DEF_SEGSIZE + 1);
     let mut n_dir_entries = DEF_DIRSIZE;
@@ -563,14 +569,23 @@ pub fn hash_estimate_size(num_entries: i64, entrysize: Size) -> Size {
     }
 
     let mut size = MAXALIGN(size_of::<HASHHDR>());
-    size += n_dir_entries as usize * size_of::<HASHSEGMENT>();
-    size += n_segments as usize * MAXALIGN(DEF_SEGSIZE as usize * size_of::<*mut HASHELEMENT>());
+    size = add_size(size, mul_size(n_dir_entries as usize, size_of::<HASHSEGMENT>())?)?;
+    size = add_size(
+        size,
+        mul_size(
+            n_segments as usize,
+            MAXALIGN(DEF_SEGSIZE as usize * size_of::<*mut HASHELEMENT>()),
+        )?,
+    )?;
     let element_alloc_cnt = choose_nelem_alloc(entrysize) as i64;
     let n_element_allocs = (num_entries - 1) / element_alloc_cnt + 1;
     let element_size = MAXALIGN(size_of::<HASHELEMENT>()) + MAXALIGN(entrysize);
-    size += (n_element_allocs * element_alloc_cnt) as usize * element_size;
+    size = add_size(
+        size,
+        mul_size(n_element_allocs as usize, mul_size(element_alloc_cnt as usize, element_size)?)?,
+    )?;
 
-    size
+    Ok(size)
 }
 
 pub fn hash_select_dirsize(num_entries: i64) -> i64 {
@@ -602,15 +617,15 @@ pub fn hash_destroy(hashp: *mut HTAB) {
 
 /// Crash-cycle reset in place (notes/crash-restart-design.md): unlinks every
 /// live entry back onto the freelists and re-arms freelist counts/spinlocks,
-/// restoring the post-create boot image without reallocating. Only for fully
-/// preallocated shared tables — bucket geometry never changed since create.
+/// restoring an empty table without reallocating. Shared tables only; a
+/// table that grew keeps its (still mapped) segments and bucket geometry.
 ///
 /// # Safety
 /// Caller must have exclusive access to the table (crash choreography: every
 /// child is dead, only the postmaster thread runs).
 pub unsafe fn hash_reset_after_crash(hashp: *mut HTAB) {
     let hctl = (*hashp).hctl;
-    assert!((*hashp).isshared && (*hashp).isfixed);
+    assert!((*hashp).isshared);
     for bucket in 0..=(*hctl).max_bucket as i64 {
         let segp = *(*hashp).dir.offset((bucket >> (*hashp).sshift) as isize);
         let slot = segp.offset(MOD(bucket, (*hashp).ssize) as isize);
@@ -1278,15 +1293,7 @@ fn frozen_error(op: &str, hashp: *mut HTAB) -> Box<PgError> {
 
 pub fn my_log2(num: i64) -> i32 {
     let num = num.min(i64::MAX / 2);
-    pg_ceil_log2_64(num)
-}
-
-fn pg_ceil_log2_64(num: i64) -> i32 {
-    if num <= 1 {
-        return 0;
-    }
-    let v = (num - 1) as u64;
-    (64 - v.leading_zeros()) as i32
+    ::pg_bitutils::pg_ceil_log2_64(num as u64) as i32
 }
 
 fn next_pow2_long(num: i64) -> i64 {

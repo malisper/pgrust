@@ -5,6 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+pgsync = { path = "../../../../_support/pgsync" }
+instrument = { path = "../../../executor/instrument" }
+backend_progress = { path = "../../../utils/activity/backend_progress" }
 bufmgr = { path = "../../../storage/buffer/bufmgr" }
 bulkwrite = { path = "../../../storage/smgr/bulkwrite" }
 datum = { path = "../../../../_support/types/datum" }
@@ -23,6 +26,8 @@ tuplesort = { path = "../../../utils/sort/tuplesort" }
 init_small = { path = "../../../utils/init/init_small" }
 # M4.2 pool arm (pool.rs)
 parallel = { path = "../../transam/parallel" }
+elog = { path = "../../../utils/error/elog" }
+types_dest = { path = "../../../../_support/types/types_dest" }
 xact = { path = "../../transam/xact" }
 table = { path = "../../table/table" }
 indexam = { path = "../../index/indexam" }
@@ -35,6 +40,11 @@ postgres_seams = { path = "../../../tcop/postgres_seams" }
 catalog = { path = "../../../catalog/catalog" }
 procarray = { path = "../../../storage/ipc/procarray" }
 clauses = { path = "../../../optimizer/util/clauses" }
+tableam = { path = "../../table/tableam" }
+snapmgr = { path = "../../../utils/time/snapmgr" }
+backend_status = { path = "../../../utils/activity/backend_status" }
+lmgr_proc = { path = "../../../storage/lmgr/lmgr_proc" }
 
 [dev-dependencies]
+transam_xlog_seams = { path = "../../transam/transam_xlog_seams" }
 syscache_seams = { path = "../../../utils/cache/syscache_seams" }

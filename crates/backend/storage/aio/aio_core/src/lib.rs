@@ -50,7 +50,7 @@ pub use io::{
     pgaio_io_current, pgaio_io_op_name, pgaio_io_set_iovec_pages, pgaio_io_start_readv_current,
 };
 pub use method_worker::{
-    pgaio_worker_cycle, pgaio_worker_executed_count, pgaio_worker_register,
+    pgaio_worker_cycle, pgaio_worker_register,
     pgaio_workers_enabled,
 };
 pub use target::{pgaio_io_get_target_data, pgaio_io_set_target_smgr, pgaio_io_target_name};
@@ -368,6 +368,8 @@ pub struct PgAioHandleSnapshot {
     pub generation: u64,
     pub state: u8,
     pub owner_procno: i32,
+    /// Owner pid read before the generation re-check (aio_funcs.c:113-117).
+    pub owner_pid: i32,
     pub op: u8,
     pub op_offset: u64,
     /// iov_byte_length(iov, iov_length): bytes the op covers.
@@ -386,6 +388,19 @@ pub struct PgAioHandleSnapshot {
 /// means the IO was recycled (don't display it); a state change means retry.
 /// `None` for IDLE or recycled handles.
 pub fn pgaio_io_snapshot(index: u32) -> Option<PgAioHandleSnapshot> {
+    pgaio_io_snapshot_with(index, |procno| {
+        lmgr_proc::GetPGProcByNumber(procno).pid.load(Ordering::Relaxed)
+    })
+}
+
+/// [`pgaio_io_snapshot`] with the owner-pid read injected: it runs between
+/// the copy and the generation re-check, so an owner that exited (after
+/// waiting for its IO) is caught by that check rather than reported as pid
+/// 0 or a slot reuser.
+pub fn pgaio_io_snapshot_with(
+    index: u32,
+    owner_pid_of: impl Fn(types_core::ProcNumber) -> i32,
+) -> Option<PgAioHandleSnapshot> {
     use std::sync::atomic::fence;
 
     let h = ioh(index);
@@ -420,6 +435,7 @@ pub fn pgaio_io_snapshot(index: u32) -> Option<PgAioHandleSnapshot> {
         let flags = h.flags.load(Ordering::Relaxed);
         let result = h.result.load(Ordering::Relaxed);
         let owner_procno = h.owner_procno;
+        let owner_pid = owner_pid_of(owner_procno);
 
         // 3) pg_read_barrier()
         fence(Ordering::Acquire);
@@ -435,6 +451,7 @@ pub fn pgaio_io_snapshot(index: u32) -> Option<PgAioHandleSnapshot> {
             generation: start_generation,
             state: start_state,
             owner_procno,
+            owner_pid,
             op: d.op,
             op_offset: d.op_data.offset,
             iov_bytes: iov_len_sum,
@@ -576,6 +593,8 @@ fn check_io_max_concurrency(
 
 pub fn init_seams() {
     aio_seams::pgaio_init_backend::set(pgaio_init_backend);
+    aio_seams::pgaio_enter_batchmode::set(pgaio_enter_batchmode);
+    aio_seams::pgaio_exit_batchmode::set(pgaio_exit_batchmode);
     aio_seams::at_eoxact_aio::set(AtEOXact_Aio);
     aio_seams::pgaio_error_cleanup::set(pgaio_error_cleanup);
     aio_seams::pgaio_closing_fd::set(pgaio_closing_fd);

@@ -21,11 +21,11 @@ mod ws_tests;
 
 use ::adt_float::{float8_max, float8_mi, float8_min, float8_mul};
 use ::types_core::geo::{Point, BOX, PATH_HEADER_SIZE, POLYGON_HEADER_SIZE};
-use ::types_error::{PgError, PgResult, ERRCODE_INVALID_TEXT_REPRESENTATION};
+use ::types_error::{PgError, PgResult};
 
 pub const EPSILON: f64 = 1.0E-06;
 
-pub(crate) const M_PI: f64 = core::f64::consts::PI;
+pub const M_PI: f64 = core::f64::consts::PI;
 
 #[inline]
 pub fn FPzero(a: f64) -> bool {
@@ -100,19 +100,10 @@ pub fn pg_hypot(x: f64, y: f64) -> PgResult<f64> {
         return Ok(x);
     }
     let yx = y / x;
-    // Float-parity law: the conformance reference is PostgreSQL 18.3 pgdg
-    // linux/amd64 (SSE2 baseline, NO FMA — every C float op rounds
-    // separately), so `1.0 + yx*yx` must stay UNFUSED. An earlier revision
-    // fused this with `f64::mul_add` to chase an aarch64-compiled C twin
-    // (default fp-contract contracts the add into fma) — that referee was
-    // inverted: a fuzzing round (run b7c2944201...-59-13, seed
-    // 3161693741062387539) caught the fused form diverging from the real
-    // amd64 oracle in the last ulp on `point <-> point`
-    // (0.5901699437494736 vs C's ...745). Same class as the regr
-    // aggregates (PR #1538) and percentile_cont (PR #1540): plain op
-    // order, never mul_add, in ported float paths; ARM C builds need
-    // -ffp-contract=off before they may referee.
-    let result = x * (1.0 + yx * yx).sqrt();
+    // geo_ops.c:5554 `x * sqrt(1.0 + (yx * yx))`: GCC on aarch64 fuses
+    // `1.0 + yx*yx` (fmadd); x86-64 rounds twice. Match the platform's PG
+    // (D400 ruling, fp_contract).
+    let result = x * ::fp_contract::fmadd(yx, yx, 1.0).sqrt();
     if result.is_infinite() {
         return Err(Box::new(::adt_float::float_overflow_error()));
     }
@@ -128,11 +119,8 @@ pub fn point_dt(pt1: &Point, pt2: &Point) -> PgResult<f64> {
 }
 
 #[cold]
-pub(crate) fn invalid_input(type_name: &str, orig: &str) -> PgError {
-    PgError::error(format!(
-        "invalid input syntax for type {type_name}: \"{orig}\""
-    ))
-    .with_sqlstate(ERRCODE_INVALID_TEXT_REPRESENTATION)
+pub(crate) fn invalid_input(type_name: &str, orig: &[u8]) -> PgError {
+    ::adt_float::io::invalid_input(type_name, orig)
 }
 
 /// box_in core.
@@ -553,18 +541,14 @@ mod tests {
         assert_eq!(pg_hypot(3.0, 4.0).unwrap(), 5.0);
         assert_eq!(pg_hypot(0.0, 0.0).unwrap(), 0.0);
         assert!(pg_hypot(f64::INFINITY, f64::NAN).unwrap().is_infinite());
-        // Byte-parity pins for the UNCONTRACTED form (1.0 + yx*yx rounds
-        // separately) — verified against the authoritative referee, pgdg
-        // PostgreSQL 18 on linux/amd64 (docker --platform linux/amd64,
-        // 2026-08-25): `SELECT radius(circle(box '(137,582),(867,821)'))`
-        // = 384.06412225043886. C compiled on aarch64 with default
-        // fp-contract fuses and prints ...874 — it is NOT a valid referee
-        // (float-parity law; Antithesis r11 seed 3161693741062387539).
-        assert_eq!(pg_hypot(365.0, 119.5).unwrap(), 384.06412225043886_f64);
-        // rect.data witness row (box '(11003,10859),(10950,10765)'):
-        // amd64 referee radius(circle(box)) = 53.95600059307584; the
-        // aarch64-contracted form gives ...583.
-        assert_eq!(pg_hypot(26.5, 47.0).unwrap(), 53.95600059307584_f64);
+        // geo_ops.c:5554 contraction pins (D400): PG 18.6 pgdg aarch64
+        // (fmadd) vs pgdg amd64 (unfused), `radius(circle(box ...))` and
+        // `point <-> point` / `circle <-> point`.
+        let arm = cfg!(target_arch = "aarch64");
+        let pick = |a: f64, x: f64| if arm { a } else { x };
+        assert_eq!(pg_hypot(365.0, 119.5).unwrap(), pick(384.06412225043874, 384.06412225043886));
+        assert_eq!(pg_hypot(26.5, 47.0).unwrap(), pick(53.95600059307583, 53.95600059307584));
+        assert_eq!(pg_hypot(2.0, 5.0).unwrap(), pick(5.385164807134504, 5.385164807134505));
     }
 
     #[test]

@@ -72,7 +72,10 @@ pub(crate) unsafe fn node_to_xmltype(cur: *mut xmlNode) -> PgResult<Vec<u8>> {
 fn float8out(v: f64) -> Vec<u8> {
     let mut buf = [0u8; adt_float::MAXDOUBLEWIDTH];
     let len = adt_float::float8out(v, &mut buf);
-    buf[..len].to_vec()
+    let mut out = Vec::new();
+    let _ = out.try_reserve_exact(len);
+    out.extend_from_slice(&buf[..len]);
+    out
 }
 
 /// C `xml_xpathobjtoxmlarray` (xml.c:4243): result count plus, when wanted,
@@ -102,7 +105,11 @@ unsafe fn xpathobj_to_xmlarray(
             XPATH_BOOLEAN => {
                 if let Some(out) = collect {
                     // map_sql_value_to_xml_value(BOOLOID).
-                    out.push(if hdr.boolval != 0 { b"true".to_vec() } else { b"false".to_vec() });
+                    out.push(if hdr.boolval != 0 {
+                        Vec::from(b"true".as_slice())
+                    } else {
+                        Vec::from(b"false".as_slice())
+                    });
                 }
                 Ok(1)
             }
@@ -130,6 +137,26 @@ unsafe fn xpathobj_to_xmlarray(
     }
 }
 
+// xml.c:4449 "%s" of the text payloads: their bytes verbatim (SQL_ASCII
+// high bytes).
+#[cold]
+fn namespace_registration_failed(name: &[u8], uri: &[u8]) -> PgError {
+    match (core::str::from_utf8(name), core::str::from_utf8(uri)) {
+        (Ok(name), Ok(uri)) => PgError::error(format!(
+            "could not register XML namespace with name \"{name}\" and URI \"{uri}\""
+        )),
+        _ => {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"could not register XML namespace with name \"");
+            msg.extend_from_slice(name);
+            msg.extend_from_slice(b"\" and URI \"");
+            msg.extend_from_slice(uri);
+            msg.push(b'"');
+            PgError::error_raw_message(msg)
+        }
+    }
+}
+
 /// C `xpath_internal` (xml.c:4323). `namespaces` is the flattened text[]
 /// image (None for xmlexists). Returns the match count; fills `collect` with
 /// xmltype payloads when given.
@@ -139,6 +166,7 @@ pub fn xpath_internal(
     namespaces: Option<&[u8]>,
     collect: Option<&mut Vec<Vec<u8>>>,
 ) -> PgResult<i32> {
+    crate::require_libxml()?;
     // Namespace NULLs are only rejected at registration time (xml.c:4438),
     // after the empty-expression check and the document parse.
     let mut ns_pairs: Vec<(Option<Vec<u8>>, Option<Vec<u8>>)> = Vec::new();
@@ -181,7 +209,7 @@ pub fn xpath_internal(
     // assertions); ignore decl-parse failure, letting xmlCtxtReadMemory report.
     let mut xmldecl_len: usize = 0;
     if ::mbutils::GetDatabaseEncoding() == PG_UTF8 {
-        let mut work = data.to_vec();
+        let mut work = ::mcx::std_vec_from_slice("xml", &data)?;
         work.push(0);
         let _ = parse_xml_decl(&work, Some(&mut xmldecl_len), None, None, None);
     }
@@ -213,6 +241,7 @@ pub fn xpath_internal(
                 (x.xmlFreeDoc)(doc);
             }
             (x.xmlFreeParserCtxt)(ctxt);
+            crate::errhandler::flush_xml_warnings();
             return Err(
                 xml_ereport("could not parse XML document", ERRCODE_INVALID_XML_DOCUMENT).into(),
             );
@@ -257,12 +286,7 @@ pub fn xpath_internal(
             let u = cstr(uri);
             if (x.xmlXPathRegisterNs)(xpathctx, n.as_ptr(), u.as_ptr()) != 0 {
                 cleanup(core::ptr::null_mut(), core::ptr::null_mut(), xpathctx);
-                return Err(PgError::error(format!(
-                    "could not register XML namespace with name \"{}\" and URI \"{}\"",
-                    String::from_utf8_lossy(name),
-                    String::from_utf8_lossy(uri)
-                ))
-                .into());
+                return Err(namespace_registration_failed(name, uri).into());
             }
         }
 
@@ -298,9 +322,13 @@ fn text_datum_payload(d: ::datum::Datum) -> Vec<u8> {
     unsafe {
         let total = ::types_tuple::varatt::varsize_any(p);
         let image = core::slice::from_raw_parts(p, total);
-        match image.first() {
-            Some(&h) if h & 0x01 == 0x01 => image[1..].to_vec(),
-            _ => image[::datum::VARHDRSZ..].to_vec(),
-        }
+        let slice = match image.first() {
+            Some(&h) if h & 0x01 == 0x01 => &image[1..],
+            _ => &image[::datum::VARHDRSZ..],
+        };
+        let mut out = Vec::new();
+        let _ = out.try_reserve_exact(slice.len());
+        out.extend_from_slice(slice);
+        out
     }
 }

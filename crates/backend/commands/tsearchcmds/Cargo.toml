@@ -27,6 +27,7 @@ pg_depend = { path = "../../catalog/pg_depend" }
 pg_shdepend = { path = "../../catalog/pg_shdepend" }
 aclchk = { path = "../../catalog/aclchk" }
 miscinit = { path = "../../utils/init/miscinit" }
+init_small = { path = "../../utils/init/init_small" }
 objectaccess = { path = "../../catalog/objectaccess" }
 superuser = { path = "../../utils/misc/superuser" }
 cache_syscache = { path = "../../utils/cache/cache_syscache" }
@@ -34,6 +35,7 @@ types_fmgr = { path = "../../../_support/types/fmgr" }
 fmgr_seams = { path = "../../utils/fmgr/fmgr_seams" }
 elog_seams = { path = "../../utils/error/elog_seams" }
 format_type = { path = "../../utils/adt/format_type" }
+adt_float = { path = "../../utils/adt/float" }
 varlena = { path = "../../utils/adt/varlena" }
 ts_locale = { path = "../../tsearch/ts_locale" }
 rel_vocab = { path = "../../../_support/types/rel_vocab" }

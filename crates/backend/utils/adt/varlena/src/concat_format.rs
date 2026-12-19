@@ -10,7 +10,7 @@ use types_core::catalog::{INT2OID, INT4OID};
 use types_core::{InvalidOid, Oid, OidIsValid};
 use types_error::{
     PgError, PgResult, ERRCODE_INVALID_PARAMETER_VALUE, ERRCODE_NULL_VALUE_NOT_ALLOWED,
-    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE, ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+    ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 use types_fmgr::{function_call1_coll_in, FmgrInfo, FunctionCallInfoBaseData as Fcinfo};
 
@@ -83,21 +83,23 @@ fn too_few_arguments() -> Box<PgError> {
 #[inline(never)]
 fn unrecognized_specifier(fmt: &[u8], cp: usize) -> Box<PgError> {
     let tail = &fmt[cp..];
-    let ch = match core::str::from_utf8(tail) {
-        Ok(s) => s.chars().next().map(String::from).unwrap_or_default(),
-        Err(e) if e.valid_up_to() > 0 => {
-            // SAFETY: valid_up_to bytes are valid UTF-8.
-            unsafe { core::str::from_utf8_unchecked(&tail[..e.valid_up_to()]) }
-                .chars()
-                .next()
-                .map(String::from)
-                .unwrap_or_default()
+    let len = match mbutils::pg_mblen_range(tail) {
+        Ok(len) => len as usize,
+        Err(e) => return e,
+    };
+    let ch = &tail[..len];
+    let err = match core::str::from_utf8(ch) {
+        Ok(s) => PgError::error(format!("unrecognized format() type specifier \"{s}\"")),
+        Err(_) => {
+            let mut msg = Vec::new();
+            msg.extend_from_slice(b"unrecognized format() type specifier \"");
+            msg.extend_from_slice(ch);
+            msg.push(b'"');
+            PgError::error_raw_message(msg)
         }
-        Err(_) => String::from_utf8_lossy(&tail[..1]).into_owned(),
     };
     Box::new(
-        PgError::error(format!("unrecognized format() type specifier \"{ch}\""))
-            .with_sqlstate(ERRCODE_INVALID_PARAMETER_VALUE)
+        err.with_sqlstate(ERRCODE_INVALID_PARAMETER_VALUE)
             .with_hint("For a single \"%\" use \"%%\"."),
     )
 }
@@ -156,10 +158,9 @@ fn array_out_cache<'f>(
     Ok(flinfo.fn_extra_mut::<ArrayOutCache>().unwrap())
 }
 
-#[cold]
-#[inline(never)]
-fn formatted_concat_limit() -> Box<PgError> {
-    Box::new(PgError::error("out of memory").with_sqlstate(ERRCODE_PROGRAM_LIMIT_EXCEEDED))
+// ruleutils.c:13121 quote_identifier: palloc(strlen(ident) + nquotes + 3).
+pub(crate) fn quote_identifier_alloc_check(len: usize, nquotes: usize) -> PgResult<()> {
+    mcx::check_alloc_size(len + nquotes + 3)
 }
 
 // concat_internal's VARIADIC-array leg == array_to_text_internal with a NULL
@@ -189,21 +190,10 @@ fn concat_variadic_array(
         let s = output_to_bytes(&mut cache.finfo, mcx, value)?;
         if first {
             first = false;
+            out.append_bytes(s)?;
         } else {
-            // Formatted StringInfo appends reserve the formatter's NUL-inclusive estimate.
-            let needed = sepstr.len() + s.len();
-            if out.capacity() - out.len() < 16 {
-                out.enlarge(32)?;
-            }
-            if needed >= out.capacity() - out.len() {
-                if needed >= mcx::MAX_ALLOC_SIZE {
-                    return Err(formatted_concat_limit());
-                }
-                out.enlarge(needed + 1)?;
-            }
-            out.append_bytes(sepstr)?;
+            out.append_formatted(&[sepstr, s])?;
         }
-        out.append_bytes(s)?;
     }
     Ok(types_fmgr::varlena_result(cstring_to_text(mcx, out.as_bytes())?))
 }
@@ -229,7 +219,10 @@ fn concat_internal(
     }
 
     if flinfo.fn_extra_ref::<ConcatFout>().is_none() {
-        let mut infos = Vec::with_capacity(nargs);
+        let mut infos = Vec::new();
+        infos
+            .try_reserve_exact(nargs)
+            .map_err(|_| mcx::oom_named("fmgr_info", nargs * core::mem::size_of::<types_fmgr::FmgrInfo>()))?;
         for i in 0..nargs {
             let valtype = fmgr_seams::get_fn_expr_argtype::call(flinfo, i as i16);
             if !OidIsValid(valtype) {
@@ -437,6 +430,7 @@ fn string_conversion<'mcx>(
     let s = output_to_bytes(finfo, mcx, value)?;
     match conversion {
         b'I' => {
+            quote_identifier_alloc_check(s.len(), s.iter().filter(|&&b| b == b'"').count())?;
             let quoted = format_type::quote_identifier_bytes(s);
             append_padded(out, &quoted, flags, width)
         }

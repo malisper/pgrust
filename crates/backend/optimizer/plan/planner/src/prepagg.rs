@@ -310,14 +310,14 @@ fn preprocess_aggrefs_walker<'mcx>(
         },
         NodeTag::T_JsonExpr => {
             let j = node.as_json_expr().unwrap();
-            for e in [j.formatted_expr, j.path_spec, j.on_empty, j.on_error]
-                .into_iter()
-                .flatten()
-            {
+            for e in [j.formatted_expr, j.path_spec].into_iter().flatten() {
                 preprocess_aggrefs_walker(run, e)?;
             }
             for v in &j.passing_values {
                 preprocess_aggrefs_walker(run, v)?;
+            }
+            for e in [j.on_empty, j.on_error].into_iter().flatten() {
+                preprocess_aggrefs_walker(run, e)?;
             }
             Ok(())
         }
@@ -402,6 +402,9 @@ fn preprocess_aggref<'mcx>(run: &mut PlannerRun<'mcx>, node: Node<'mcx>) -> PgRe
         if !aggref.aggorder.is_nil() || !aggref.aggdistinct.is_nil() {
             run.root.numOrderedAggs += 1;
             run.root.hasNonPartialAggs = true;
+            if !aggref.aggorder.is_nil() {
+                run.root.numOrderByAggs += 1;
+            }
         }
 
         let (transtype_len, transtype_byval) = lsyscache::get_typlenbyval(aggtranstype)?;

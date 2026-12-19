@@ -154,7 +154,7 @@ impl<'mcx> DeparseContext<'mcx> {
             window_clause: None,
             varprefix: false,
             pretty_flags,
-            wrap_column: -1,
+            wrap_column: crate::viewdef::WRAP_COLUMN_DEFAULT,
             indent_level: 0,
             colnames_visible: true,
             in_group_by: false,
@@ -218,10 +218,12 @@ pub fn deparse_expression_pretty<'mcx>(
 ) -> PgResult<String> {
     let mut ctx = DeparseContext::new(mcx, pretty_flags);
     if relid != InvalidOid {
-        let relname = lsyscache::get_rel_name(mcx, relid)?
-            .expect("deparse_context_for: relation exists")
-            .as_str()
-            .to_owned();
+        // ruleutils.c:13171 get_relation_name: a vanished pg_class row is a
+        // catchable elog(ERROR).
+        let Some(relname) = lsyscache::get_rel_name(mcx, relid)? else {
+            return Err(crate::cache_lookup_failed("relation", relid));
+        };
+        let relname = relname.as_str().to_owned();
         ctx.namespaces.push(Rc::new(query::deparse_context_for(mcx, &relname, relid)?));
     }
     get_rule_expr(expr, &mut ctx, showimplicit)?;
@@ -1742,7 +1744,7 @@ fn get_func_expr<'mcx>(
     }
 
     check_deparse_nargs(expr.args.len())?;
-    let mut argtypes = Vec::with_capacity(expr.args.len());
+    let mut argtypes = ::mcx::std_vec_with_capacity("ruleutils", expr.args.len())?;
     let mut argnames = Vec::new();
     for arg in expr.args.iter() {
         if let Some(na) = arg.as_named_arg_expr() {
@@ -2080,7 +2082,7 @@ fn get_windowfunc_expr_helper<'mcx>(
     if let Some((_, funcname, _)) = json {
         ctx.buf.push_str(funcname);
     } else {
-        let mut argtypes = Vec::with_capacity(wfunc.args.len());
+        let mut argtypes = ::mcx::std_vec_with_capacity("ruleutils", wfunc.args.len())?;
         let mut argnames = Vec::new();
         for arg in wfunc.args.iter() {
             if let Some(na) = arg.as_named_arg_expr() {
@@ -3017,7 +3019,7 @@ pub(crate) fn get_name_for_var_field<'mcx>(
                 expr = ste.expr;
                 if expr.node_tag() == NodeTag::T_Var {
                     let parents: Vec<Rc<DeparseNamespace<'mcx>>> =
-                        ctx.namespaces[netlevelsup..].to_vec();
+                        ::mcx::std_vec_from_slice("adt", &ctx.namespaces[netlevelsup..])?;
                     let mydpns =
                         Rc::new(query::set_deparse_for_query(ctx.mcx, subquery, &parents)?);
                     let save_ns = std::mem::replace(
@@ -3095,7 +3097,7 @@ pub(crate) fn get_name_for_var_field<'mcx>(
                 expr = ste.expr;
                 if expr.node_tag() == NodeTag::T_Var {
                     let parents: Vec<Rc<DeparseNamespace<'mcx>>> =
-                        ctx.namespaces[ctelevelsup..].to_vec();
+                        ::mcx::std_vec_from_slice("adt", &ctx.namespaces[ctelevelsup..])?;
                     let mydpns =
                         Rc::new(query::set_deparse_for_query(ctx.mcx, ctequery, &parents)?);
                     let save_ns = std::mem::replace(

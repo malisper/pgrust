@@ -26,7 +26,8 @@ types_rel = { path = "../../../../_support/types/rel" }
 catalog = { path = "../../../catalog/catalog" }
 indexam = { path = "../../../access/index/indexam" }
 types_scan = { path = "../../../../_support/types/types_scan" }
-genam_seams = { path = "../../../access/index/genam_seams" }
+genam = { path = "../../../access/index/genam" }
+snapmgr = { path = "../../time/snapmgr" }
 table = { path = "../../../access/table/table" }
 dbcommands = { path = "../../../commands/dbcommands" }
 trigger_seams = { path = "../../../commands/trigger_seams" }
@@ -52,12 +53,15 @@ fd = { path = "../../../storage/file/fd" }
 parser_small1 = { path = "../../../parser/parser_small1" }
 ruleutils = { path = "../ruleutils" }
 format_type = { path = "../format_type" }
+coerce = { path = "../../../parser/coerce" }
 miscinit = { path = "../../init/miscinit" }
 guc = { path = "../../misc/guc" }
 guc_tables = { path = "../../misc/guc_tables" }
 walsummarizer_seams = { path = "../../../postmaster/walsummarizer_seams" }
 superuser_seams = { path = "../../misc/superuser_seams" }
 varsup = { path = "../../../access/transam/varsup" }
+tupdesc = { path = "../../../access/common/tupdesc" }
+typcache_seams = { path = "../../cache/typcache_seams" }
 
 [dev-dependencies]
 fmgr_core = { path = "../../fmgr/fmgr_core" }

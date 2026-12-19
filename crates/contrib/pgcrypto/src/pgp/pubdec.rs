@@ -1,7 +1,7 @@
 
 use super::consts::*;
-use super::context::PgpContext;
-use super::mpi::{self, read_mpi, Mpi};
+use super::mpi::{self, read_mpi_pull, Mpi};
+use super::pull::{expect_packet_end, getbyte, read_fixed, Dcx, PRes, Pull};
 use super::pubkey::{KeyMaterial, PubKey, PGP_PUB_ELG_ENCRYPT, PGP_PUB_RSA_ENCRYPT,
     PGP_PUB_RSA_ENCRYPT_SIGN};
 
@@ -50,78 +50,64 @@ fn padded_bytes(m: &Mpi) -> Vec<u8> {
 // px.c:70 PXE_PGP_WRONG_KEY, the pubenc session-key failures (pgp-pubdec.c).
 const PUB_WRONG_KEY: &str = "Wrong key";
 
-pub fn parse_pubenc_sesskey(
-    ctx: &mut PgpContext,
-    pk: &PubKey,
-    body: &[u8],
-) -> Result<(i32, Vec<u8>), String> {
-    if body.len() < 10 {
-        return Err(CORRUPT_DATA.to_string());
+/// pgp-pubdec.c:148 pgp_parse_pubenc_sesskey.
+pub fn parse_pubenc_sesskey(cx: &mut Dcx, pk: &PubKey, pkt: &mut dyn Pull) -> PRes<(i32, Vec<u8>)> {
+    let ver = getbyte(pkt, cx)?;
+    if ver != 3 {
+        return Err(cx.corrupt(&format!("unknown pubenc_sesskey pkt ver={ver}")));
     }
-    if body[0] != 3 {
-        ctx.dbg(&format!("unknown pubenc_sesskey pkt ver={}", body[0]));
-        return Err(CORRUPT_DATA.to_string());
-    }
-    let key_id = &body[1..9];
-    let any_key = [0u8; 8];
-    if key_id != any_key && key_id != pk.key_id {
-        ctx.dbg("key_id's does not match");
+    let key_id = read_fixed(pkt, cx, 8)?;
+    if key_id != [0u8; 8] && key_id != pk.key_id {
+        cx.dbg("key_id's does not match");
         return Err(PUB_WRONG_KEY.to_string());
     }
-    let algo = body[9] as i32;
-    let mut pos = 10usize;
-
+    let algo = getbyte(pkt, cx)? as i32;
     let m: Mpi = match algo {
         PGP_PUB_ELG_ENCRYPT => {
+            let KeyMaterial::Elg { p, x, .. } = &pk.material else {
+                return Err(PUB_WRONG_KEY.to_string());
+            };
             if pk.algo != PGP_PUB_ELG_ENCRYPT {
-                return Err("Wrong key".to_string());
+                return Err(PUB_WRONG_KEY.to_string());
             }
-            if let KeyMaterial::Elg { p, x, .. } = &pk.material {
-                let x = x.as_ref().ok_or_else(|| WRONG_KEY.to_string())?;
-                let c1 = read_mpi(body, &mut pos)?;
-                let c2 = read_mpi(body, &mut pos)?;
-                mpi::elgamal_decrypt(p, x, &c1, &c2)?
-            } else {
-                return Err("Wrong key".to_string());
-            }
+            let x = x.as_ref().ok_or_else(|| WRONG_KEY.to_string())?;
+            let c1 = read_mpi_pull(pkt, cx)?;
+            let c2 = read_mpi_pull(pkt, cx)?;
+            mpi::elgamal_decrypt(p, x, &c1, &c2).map_err(|e| e.report(cx.ctx))?
         }
         PGP_PUB_RSA_ENCRYPT | PGP_PUB_RSA_ENCRYPT_SIGN => {
+            let KeyMaterial::Rsa { n, d, .. } = &pk.material else {
+                return Err(PUB_WRONG_KEY.to_string());
+            };
             if pk.algo != PGP_PUB_RSA_ENCRYPT && pk.algo != PGP_PUB_RSA_ENCRYPT_SIGN {
-                return Err("Wrong key".to_string());
+                return Err(PUB_WRONG_KEY.to_string());
             }
-            if let KeyMaterial::Rsa { n, d, .. } = &pk.material {
-                let d = d.as_ref().ok_or_else(|| WRONG_KEY.to_string())?;
-                let c = read_mpi(body, &mut pos)?;
-                mpi::rsa_decrypt(n, d, &c)?
-            } else {
-                return Err("Wrong key".to_string());
-            }
+            let d = d.as_ref().ok_or_else(|| WRONG_KEY.to_string())?;
+            let c = read_mpi_pull(pkt, cx)?;
+            mpi::rsa_decrypt(n, d, &c).map_err(|e| e.report(cx.ctx))?
         }
-        _ => return Err("Unknown public-key encryption algorithm".to_string()),
+        _ => return Err(UNKNOWN_PUBALGO.to_string()),
     };
 
     let padded = padded_bytes(&m);
-    let off = match check_eme_pkcs1_v15(&padded) {
-        Some(off) => off,
-        None => {
-            ctx.dbg("check_eme_pkcs1_v15 failed");
-            return Err(PUB_WRONG_KEY.to_string());
-        }
+    let Some(off) = check_eme_pkcs1_v15(&padded) else {
+        cx.dbg("check_eme_pkcs1_v15 failed");
+        return Err(PUB_WRONG_KEY.to_string());
     };
     let msg = &padded[off..];
     if let Err(why) = control_cksum(msg) {
         if why != PUB_WRONG_KEY {
-            ctx.dbg(why);
+            cx.dbg(why);
         }
         return Err(PUB_WRONG_KEY.to_string());
     }
-
     let sess_key_len = msg.len() - 3;
     if sess_key_len > PGP_MAX_KEY {
-        ctx.dbg(&format!("incorrect session key length={sess_key_len}"));
+        cx.dbg(&format!("incorrect session key length={sess_key_len}"));
         return Err("Session key too big".to_string());
     }
     let cipher_algo = msg[0] as i32;
     let sess_key = msg[1..1 + sess_key_len].to_vec();
+    expect_packet_end(pkt, cx)?;
     Ok((cipher_algo, sess_key))
 }

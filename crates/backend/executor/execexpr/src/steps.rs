@@ -28,6 +28,15 @@ pub struct OutRef(pub(crate) NonNull<NullableDatum>);
 // dense #[repr(u8)] enum; only the SELECT-1/point-select families are ported
 // (deferred families in notes at lib.rs). Discriminants are internal — C's
 // EEOP_* numbering is not a compat surface.
+/// nodeagg's presorted-DISTINCT row hook (`Step::AggPresortedTrans`): a
+/// query-lifetime context cell and the function that runs the entry's
+/// dedup + transition over it.
+#[derive(Clone, Copy, Debug)]
+pub struct AggPresortedHook {
+    pub ctx: NonNull<()>,
+    pub call: unsafe fn(NonNull<()>) -> PgResult<()>,
+}
+
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
 pub enum Step {
@@ -101,6 +110,9 @@ pub enum Step {
     // not at init — EXPLAIN (GENERIC_PLAN) inits but never evaluates.
     ParamExternMissing {
         paramid: i32,
+        paramtype: Oid,
+        fetch: Option<::types_portal::params::ParamFetchHook>,
+        out: OutRef,
     },
     // PARAM_EXTERN bound as a type other than the planned one: C raises
     // ERRCODE_DATATYPE_MISMATCH at evaluation (ExecEvalParamExtern), not at
@@ -354,12 +366,26 @@ pub enum Step {
     AggOrderedMark {
         flag: NonNull<bool>,
     },
+    // C EEOP_AGG_PRESORTED_DISTINCT_SINGLE/MULTI + the transition of an
+    // aggpresorted DISTINCT aggregate, in program order: ExecBuildAggTrans
+    // emits every aggregate's steps in transno sequence, so a later
+    // aggregate's FILTER already sees this transition's effects. nodeagg's
+    // hook dedups the parked scratch args and advances the transfn.
+    AggPresortedTrans {
+        hook: AggPresortedHook,
+    },
     // C "set up aggstate->curpertrans for AggGetAggref()" (execExprInterp.c);
     // pushed only for ordered-set aggs.
     AggSetCurrent {
         agg: NonNull<::types_fmgr::AggStateNode>,
         aggref: NonNull<()>,
         shared: bool,
+    },
+    // C select_current_set before a sorted grouping set's transition
+    // (u32::MAX = the base context, for hashed sets).
+    AggSelectSet {
+        agg: NonNull<::types_fmgr::AggStateNode>,
+        setno: u32,
     },
     AggStrictInputCheck1 {
         arg: NonNull<NullableDatum>,
@@ -708,13 +734,13 @@ pub enum Step {
         transno: u16,
     },
     // C EEOP_FIELDSELECT; reads the record datum from `out`, writes the
-    // field back to `out`. Per-eval registry tupdesc copy stands in for C's
-    // rowcache (cold path; see interp). Kept last: appending preserves the
-    // hot variants' discriminants.
+    // field back to `out`; `rn` is C's rowcache. Kept last: appending
+    // preserves the hot variants' discriminants.
     FieldSelect {
         fieldnum: i16,
         resulttype: Oid,
         frame: u32,
+        rn: NonNull<RowNullState>,
         out: OutRef,
     },
     // C EEOP_ROWCOMPARE_STEP: per-column btree ORDER proc; strict-NULL input
@@ -838,7 +864,7 @@ pub struct JsonExprState {
     pub pathspec: NullableDatum,
     pub error: NullableDatum,
     pub empty: NullableDatum,
-    pub nvars: u16,
+    pub nvars: u32,
     // Parallel arrays: name/typid/typmod fixed at compile, value/isnull
     // refreshed per eval from var_cells.
     pub vars: NonNull<::adt_jsonpath_exec::JsonPathVariable<'static>>,
@@ -871,17 +897,21 @@ pub struct JsonCoercionState {
 // the values/nulls workspace shared by DEFORM, the per-field subexpressions,
 // and FORM.
 pub struct FieldStoreState {
+    pub resulttype: Oid,
     pub ncolumns: u16,
-    pub desc: NonNull<::types_tuple::TupleDescData<'static>>,
     pub columns: NonNull<NullableDatum>,
+    // C rowcache: the typcache descriptor pin, refreshed when its
+    // tupDesc_identifier changes (get_cached_rowtype on every eval).
+    pub cached: Option<core::mem::ManuallyDrop<std::rc::Rc<::types_tuple::TupleDescData<'static>>>>,
+    pub tupdesc_id: u64,
 }
 
-// Tupdescs + by-name map compile-resolved (C: first eval; plan invalidation
-// covers DDL between). map[out_i] = 1-based in attno, 0 = NULL; None = relabel.
 pub struct ConvertRowtypeState {
-    pub indesc: NonNull<::types_tuple::TupleDescData<'static>>,
-    pub outdesc: NonNull<::types_tuple::TupleDescData<'static>>,
+    pub inputtype: Oid,
+    pub outputtype: Oid,
+    pub descriptor_ids: Option<(u64, u64)>,
     pub map: Option<NonNull<[i16]>>,
+    pub mcx: Mcx<'static>,
 }
 
 // C JsonConstructorExprState: resolved-once metadata for the
@@ -908,6 +938,9 @@ pub struct RowNullState {
     pub tup_type: Oid,
     pub tup_typmod: i32,
     pub desc: Option<NonNull<::types_tuple::TupleDescData<'static>>>,
+    // Every RECORD typmod seen so far (C reuses the typcache's registered
+    // descriptors; the copies here are bounded by the registry, not by rows).
+    pub seen: PgVec<'static, (i32, NonNull<::types_tuple::TupleDescData<'static>>)>,
     pub mcx: Mcx<'static>,
     // Named-composite leg (C rowcache.cacheptr/tupdesc_id): the typcache
     // descriptor pin, refreshed when its tupDesc_identifier changes.
@@ -962,6 +995,8 @@ pub struct AggPerGroup {
     pub trans_value_is_null: bool,
     pub no_trans_value: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<AggPerGroup>() == 16);
 
 /// C's NULL `hash_pergroup[setno]`: the cell value the nullcheck step skips on
 /// (also the cells' initial, never-dereferenced value).
@@ -1263,6 +1298,7 @@ pub struct IoCoerceCalls {
     pub outcall: FuncCall,
     pub incall: FuncCall,
     pub in_strict: bool,
+    pub text_into: Option<&'static ::types_fmgr::OutInto>,
 }
 
 // FuncCall minus frame/nargs (a constant 2): keeps fused steps inside 64B.
@@ -1536,11 +1572,11 @@ impl CmpOp {
     // The conformance test in tests.rs pins this to the exact 90-OID golden
     // mapping.
     pub fn for_fn_oid(oid: Oid) -> Option<CmpOp> {
-        Some(CmpOp::from_lanereg_shape(::lanereg::aot_qual_cmp(oid)?))
+        Some(CmpOp::from_lanereg_shape(crate::batchreg::aot_qual_cmp(oid)?))
     }
 
-    fn from_lanereg_shape(s: ::lanereg::CmpShape) -> CmpOp {
-        use ::lanereg::{CmpPred as P, CmpWidth as W};
+    fn from_lanereg_shape(s: crate::batchreg::CmpShape) -> CmpOp {
+        use crate::batchreg::{CmpPred as P, CmpWidth as W};
         match (s.width, s.pred) {
             (W::I4, P::Eq) => CmpOp::Int4Eq,
             (W::I4, P::Ne) => CmpOp::Int4Ne,
@@ -2078,9 +2114,6 @@ pub struct ExprState<'mcx> {
     // C EEOP_DOMAIN_TESTVAL_EXT: econtext domainValue, same one-cell shape,
     // written via set_domain_test.
     pub(crate) ext_domain_test: Option<NonNull<NullableDatum>>,
-    // Copy-and-patch kernel entry (jit.rs); the code block itself is owned by
-    // the executor session collector, which outlives this state.
-    pub(crate) jit: Option<crate::jit::JitHandle>,
     // C mtstate->mt_merge_action stand-in: MERGE_SUPPORT_FUNC steps read this
     // compile-allocated cell; only MERGE RETURNING projections may compile it.
     pub(crate) merge_action_cell: Option<NonNull<Option<::types_nodes::nodes_enums::CmdType>>>,
@@ -2135,7 +2168,6 @@ impl<'mcx> ExprState<'mcx> {
                 escontext: None,
                 ext_case_test: None,
                 ext_domain_test: None,
-                jit: None,
                 merge_action_cell: None,
                 allow_merge_support: false,
                 cparam_arg: core::ptr::null_mut(),

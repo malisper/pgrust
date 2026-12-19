@@ -8,6 +8,7 @@ publish.workspace = true
 path = "src/lib.rs"
 
 [dependencies]
+pgrc_front = { path = "../../access/pgrcolumnar/pgrc_front" }
 stack_depth_core = { path = "../../utils/misc/stack_depth_core" }
 dfmgr = { path = "../../utils/fmgr/dfmgr" }
 copyfuncs = { path = "../../nodes/copyfuncs" }
@@ -77,6 +78,7 @@ cmdtag = { path = "../cmdtag" }
 portalmem = { path = "../../utils/mmgr/portalmem" }
 tcop_dest = { path = "../dest" }
 parser_seams = { path = "../../parser/parser_seams" }
+postgres_seams = { path = "../postgres_seams" }
 types_dest = { path = "../../../_support/types/types_dest" }
 utility_seams = { path = "../utility_seams" }
 seam_core = { path = "../../../_support/seam_core" }

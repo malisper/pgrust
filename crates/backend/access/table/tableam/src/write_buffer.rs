@@ -20,10 +20,10 @@
 //! heap contents are byte-comparable (page LSNs aside). The WAL record class
 //! moves from per-row HEAP INSERT to HEAP2 MULTI_INSERT.
 //!
-//! FLIPPED ON (GL-W0-2 + GL-W1-1): `PGRUST_CTAS_MULTIINSERT=0|off` kills,
+//! FLIPPED ON (regression + regression): `PGRUST_CTAS_MULTIINSERT=0|off` kills,
 //! restoring per-tuple inserts. The composition ladder measured the buffer
-//! eliminating the write stack's entire serial-loss class (GL-W0-2 letter)
-//! on top of GL-W1-1's own 17-32% serial CTAS wins.
+//! eliminating the write stack's entire serial-loss class (regression letter)
+//! on top of regression's own 17-32% serial CTAS wins.
 
 use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
@@ -40,7 +40,7 @@ use crate::{BulkInsertStateData, TableAm, WriteMultiInsertBuffer};
 const MAX_BUFFERED_TUPLES: usize = 1000;
 const MAX_BUFFERED_BYTES: usize = 65535;
 
-/// `PGRUST_CTAS_MULTIINSERT` (DEFAULT ON since the GL-W0-2 flip; =0|off
+/// `PGRUST_CTAS_MULTIINSERT` (DEFAULT ON since the regression flip; =0|off
 /// kills): the W1 write-buffer gate.
 /// 0 = unresolved (read env on first use), 1 = OFF, 2 = ON. AtomicU8 +
 /// `_set_for_tests` per the contract R-KNOBS idiom so a unit corpus can A/B
@@ -120,6 +120,28 @@ pub fn write_buffer_receive<'mcx>(
     Ok(())
 }
 
+/// The per-tuple receive body. C's heapam_tuple_insert materializes the
+/// incoming slot in the slot's own context (tts_mcxt); the receiver only
+/// holds its own `mcx`, so it copies into a slot it owns and inserts that.
+pub fn write_single_receive<'mcx>(
+    mcx: Mcx<'mcx>,
+    rel: &Relation<'mcx>,
+    own: &mut Option<SlotData<'mcx>>,
+    slot: &mut SlotData<'mcx>,
+    cid: CommandId,
+    options: i32,
+    bistate: Option<&mut BulkInsertStateData>,
+) -> PgResult<()> {
+    if own.is_none() {
+        *own = Some(crate::table_slot_create(mcx, rel)?);
+    }
+    let own = own.as_mut().expect("just created");
+    exectuples::exec_copy_slot(own, slot, mcx, mcx)?;
+    crate::table_tuple_insert(mcx, rel, own, cid, options, bistate)?;
+    slot.base_mut().tts_tid = own.base().tts_tid;
+    Ok(())
+}
+
 /// Flush the buffered prefix through one `table_multi_insert` call. Also the
 /// receiver-shutdown tail flush (runs before `table_finish_bulk_insert`,
 /// success path only).
@@ -135,6 +157,8 @@ pub fn write_buffer_flush<'mcx>(
         return Ok(());
     }
     let mut refs: Vec<&mut SlotData<'mcx>> = buf.slots[..buf.nused].iter_mut().collect();
+    // C divergence: C inserts these rows one at a time; extend as that path does.
+    let options = options | ::tableam_vocab::TABLE_INSERT_SINGLE_PAGE_EXTEND;
     crate::table_multi_insert(mcx, rel, &mut refs, cid, options, bistate)?;
     buf.nused = 0;
     buf.bytes = 0;

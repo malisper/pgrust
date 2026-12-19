@@ -52,7 +52,7 @@ proc_array_apply_xid_assignment	INTENTIONAL	behind standby_state() >= STANDBY_IN
 # --- F7 ---------------------------------------------------------------------
 
 # --- F8 ---------------------------------------------------------------------
-# pg_shared_memory_is_in_use: row REMOVED 2026-07-26 (GL-SHMSEAM-1). Its
+# pg_shared_memory_is_in_use: row REMOVED 2026-07-26 (regression). Its
 # "INTENTIONAL / panic backstop" classification was wrong: the seam is on the
 # migrate-from-C boot path, which every data directory a C postmaster ever held
 # reaches, and the backstop was a panic rather than a FATAL. The probe now ships
@@ -64,3 +64,6 @@ get_xlog_receipt_time	INTENTIONAL	hot-standby conflict path already loud for oth
 # --- F10-F12: DEAD (deletion candidates per audit recommendation 4) ----------
 pgaio_io_start_readv	DEAD	FileStartReadV has no production caller (re-export only); aio_uring setup is a test fixture
 lookup_pg_transform_shape	DEAD	get_transform_fromsql/tosql have no production callers
+
+# --- D3128 (pgrust main merge): main's native backward scan (#2389), not installed on the Gravity trunk ---
+plan_supports_backward_scan	SKIP	execute_plan keeps the trunk's forward-only guard and every SCROLL portal stays store-armed (D1406 / D2651 replay roads); pquery's is_installed() check takes the store arm; product decision pending (D3128)

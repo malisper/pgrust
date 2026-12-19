@@ -21,6 +21,7 @@ use types_tuple::{
 };
 use xlogreader_seams::XLogReaderState;
 use xlogutils::{XLogInitBufferForRedo, XLogReadBufferForRedo, BLK_NEEDS_REDO};
+use elog::PCT_M;
 
 pub const XLOG_HEAP_INSERT: u8 = 0x00;
 pub const XLOG_HEAP_DELETE: u8 = 0x10;
@@ -1356,10 +1357,38 @@ fn heap_xlog_visible(record: &mut XLogReaderState) -> PgResult<()> {
     Ok(())
 }
 
+/// C1 L1 (pgrc-plans/C1.md "L1"): called once per MAIN-fork block reference
+/// of every heap / heap2 record replayed successfully, after the page change.
+/// A `fn(RelFileLocator, BlockNumber)` stored as usize (the `inval.rs`
+/// engine-flush hook shape: no new dependency in a heap crate); 0 = unset.
+static REDO_BLOCK_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Install the redo block hook (the colcache marks; set once at seam init).
+pub fn set_redo_block_hook(f: fn(types_storage::RelFileLocator, types_core::BlockNumber)) {
+    REDO_BLOCK_HOOK.store(f as usize, std::sync::atomic::Ordering::Release);
+}
+
+fn redo_block_hook(record: &XLogReaderState) {
+    let p = REDO_BLOCK_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if p == 0 {
+        return;
+    }
+    // SAFETY: only ever stored from a `fn(RelFileLocator, BlockNumber)` in set_redo_block_hook.
+    let f = unsafe { std::mem::transmute::<usize, fn(types_storage::RelFileLocator, types_core::BlockNumber)>(p) };
+    let max = record.record.as_ref().map_or(-1, |r| r.max_block_id as i32);
+    for id in 0..=max {
+        if let Some((loc, fork, blk, _)) = record.block_tag_extended(id as u8) {
+            if fork == types_core::ForkNumber::MAIN_FORKNUM {
+                f(loc, blk);
+            }
+        }
+    }
+}
+
 pub fn heap_redo(record: &mut XLogReaderState) -> PgResult<()> {
     let info = record.record.as_ref().expect("heap_redo with no decoded record").xl_info
         & !XLR_INFO_MASK;
-    match info & XLOG_HEAP_OPMASK {
+    let out = match info & XLOG_HEAP_OPMASK {
         XLOG_HEAP_INSERT => heap_xlog_insert(record),
         XLOG_HEAP_DELETE => heap_xlog_delete(record),
         // TRUNCATE exists for logical decoding only; replay is a no-op.
@@ -1370,13 +1399,17 @@ pub fn heap_redo(record: &mut XLogReaderState) -> PgResult<()> {
         XLOG_HEAP_LOCK => heap_xlog_lock_common(record, false),
         XLOG_HEAP_INPLACE => heap_xlog_inplace(record),
         other => Err(panic_err(format!("heap_redo: unknown op code {other}"))),
+    };
+    if out.is_ok() {
+        redo_block_hook(record);
     }
+    out
 }
 
 pub fn heap2_redo(record: &mut XLogReaderState) -> PgResult<()> {
     let info = record.record.as_ref().expect("heap2_redo with no decoded record").xl_info
         & !XLR_INFO_MASK;
-    match info & XLOG_HEAP_OPMASK {
+    let out = match info & XLOG_HEAP_OPMASK {
         XLOG_HEAP2_PRUNE_ON_ACCESS | XLOG_HEAP2_PRUNE_VACUUM_SCAN
         | XLOG_HEAP2_PRUNE_VACUUM_CLEANUP => heap_xlog_prune_freeze(record),
         XLOG_HEAP2_VISIBLE => heap_xlog_visible(record),
@@ -1386,7 +1419,11 @@ pub fn heap2_redo(record: &mut XLogReaderState) -> PgResult<()> {
         XLOG_HEAP2_NEW_CID => Ok(()),
         XLOG_HEAP2_REWRITE => heap_xlog_logical_rewrite(record),
         other => Err(panic_err(format!("heap2_redo: unknown op code {other}"))),
+    };
+    if out.is_ok() {
+        redo_block_hook(record);
     }
+    out
 }
 
 // heap_xlog_logical_rewrite (rewriteheap.c:1073): recreate the logical
@@ -1425,16 +1462,18 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
     let create_xid = record_xid(record);
 
     let datadir = init_small::globals::DataDir().expect("heap_xlog_logical_rewrite: DataDir unset");
-    let dir = std::path::PathBuf::from(datadir).join("pg_logical/mappings");
-    let path = dir.join(format!(
-        "map-{:x}-{:x}-{:X}_{:X}-{:x}-{:x}",
+    // rewriteheap.c:1081: the messages below name the datadir-relative
+    // pg_logical/mappings/<file>.
+    let relpath = format!(
+        "pg_logical/mappings/map-{:x}-{:x}-{:X}_{:X}-{:x}-{:x}",
         mapped_db,
         mapped_rel,
         (start_lsn >> 32) as u32,
         start_lsn as u32,
         mapped_xid,
         create_xid,
-    ));
+    );
+    let path = std::path::PathBuf::from(datadir).join(&relpath);
 
     // rewriteheap.c:1085-1141: every file failure is errcode_for_file_access()
     // + "%m" (strerror of the failing call's errno); `what` carries the
@@ -1443,7 +1482,7 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
         fd::set_errno(e.raw_os_error().unwrap_or(0));
         elog::ereport(types_error::ERROR)
             .errcode_for_file_access()
-            .errmsg(format!("could not {what}: %m"))
+            .errmsg(format!("could not {what}: {PCT_M}"))
             .finish(types_error::ErrorLocation::new(
                 "src/backend/access/heap/rewriteheap.c",
                 1073,
@@ -1453,7 +1492,7 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
 
     let file = match std::fs::OpenOptions::new().create(true).write(true).open(&path) {
         Ok(f) => f,
-        Err(e) => return file_err(format!("create file \"{}\"", path.display()), e),
+        Err(e) => return file_err(format!("create file \"{relpath}\""), e),
     };
     // Truncate all data that's not guaranteed to have been safely fsynced
     // (by a previous record or by the last checkpoint). rewriteheap.c:1100:
@@ -1462,7 +1501,7 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
     if let Err(e) = file.set_len(offset) {
         // rewriteheap.c:1101-1105: "could not truncate file \"%s\" to %u: %m"
         return file_err(
-            format!("truncate file \"{}\" to {}", path.display(), offset as u32),
+            format!("truncate file \"{relpath}\" to {}", offset as u32),
             e,
         );
     }
@@ -1485,7 +1524,7 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
         f.write_all(data)
     })();
     if let Err(e) = write_res {
-        return file_err(format!("write to file \"{}\"", path.display()), e);
+        return file_err(format!("write to file \"{relpath}\""), e);
     }
     report_wait_end();
     // fsync all previously written data (rewriteheap.c:1131
@@ -1493,11 +1532,23 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
     // data_sync_elevel(ERROR) — PANIC at default data_sync_retry=off; the
     // other file_err sites (create/truncate/write) stay plain ERROR as in C.
     report_wait_start(WAIT_EVENT_LOGICAL_REWRITE_MAPPING_SYNC);
-    let synced = file.sync_all();
-    if let Err(e) = synced {
+    #[cfg(unix)]
+    let rc = {
+        use std::os::unix::io::AsRawFd;
+        fd::pg_fsync(file.as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let rc = match file.sync_all() {
+        Ok(()) => 0,
+        Err(e) => {
+            fd::set_errno(e.raw_os_error().unwrap_or(0));
+            -1
+        }
+    };
+    if rc != 0 {
         return elog::ereport(fd::data_sync_elevel(types_error::ERROR))
             .errcode_for_file_access()
-            .errmsg(format!("could not fsync file \"{}\": {e}", path.display()))
+            .errmsg(format!("could not fsync file \"{relpath}\": {PCT_M}"))
             .finish(types_error::ErrorLocation::new(
                 "src/backend/access/heap/rewriteheap.c",
                 1133,
@@ -1511,7 +1562,7 @@ fn heap_xlog_logical_rewrite(record: &mut XLogReaderState) -> PgResult<()> {
         let raw = std::os::unix::io::IntoRawFd::into_raw_fd(file);
         if fd::pg_close(raw) != 0 {
             return file_err(
-                format!("close file \"{}\"", path.display()),
+                format!("close file \"{relpath}\""),
                 std::io::Error::last_os_error(),
             );
         }

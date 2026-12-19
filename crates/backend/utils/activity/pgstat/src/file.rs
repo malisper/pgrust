@@ -9,8 +9,8 @@
 
 use core::mem::size_of;
 
-use elog::{elog, ereport};
-use types_error::{ErrorLocation, PgResult, ERROR, LOG, WARNING};
+use elog::{elog, ereport, PCT_M};
+use types_error::{ErrorLocation, PgResult, DEBUG2, ERROR, LOG, WARNING};
 
 use crate::pending::{
     PgStat_HashKey, PgStat_Kind, PGSTAT_KIND_ARCHIVER, PGSTAT_KIND_BACKEND, PGSTAT_KIND_BGWRITER,
@@ -87,7 +87,7 @@ fn entry_len(kind: PgStat_Kind) -> usize {
         PGSTAT_KIND_ARCHIVER => size_of::<crate::archiver::PgStat_ArchiverStats>(),
         PGSTAT_KIND_BGWRITER => size_of::<crate::bgwriter::PgStat_BgWriterStats>(),
         PGSTAT_KIND_CHECKPOINTER => size_of::<crate::checkpointer::PgStat_CheckpointerStats>(),
-        PGSTAT_KIND_IO => size_of::<crate::io::PgStat_IO>(),
+        PGSTAT_KIND_IO => size_of::<crate::io::PgStat_IO_File>(),
         PGSTAT_KIND_SLRU => {
             size_of::<[crate::slru::PgStat_SLRUStats; crate::slru::SLRU_NUM_ELEMENTS]>()
         }
@@ -143,6 +143,7 @@ fn push_fixed<T: Copy>(out: &mut Vec<u8>, kind: PgStat_Kind, v: &T) {
 pub(crate) fn pgstat_write_statsfile() -> PgResult<()> {
     let tmp = stat_path(PGSTAT_STAT_PERMANENT_TMPFILE);
     let dst = stat_path(PGSTAT_STAT_PERMANENT_FILENAME);
+    let _ = elog(DEBUG2, format!("writing stats file \"{PGSTAT_STAT_PERMANENT_FILENAME}\""));
     // vfs-routed (provider-seam reroute): pg_stat/ is datadir domain;
     // std::fs would bypass the sim namespace. pg_stat is one level deep.
     // C never creates the directory (initdb does); a failure here surfaces
@@ -159,7 +160,7 @@ pub(crate) fn pgstat_write_statsfile() -> PgResult<()> {
         PGSTAT_KIND_CHECKPOINTER,
         &crate::checkpointer::export_checkpointer_stats(),
     );
-    push_fixed(&mut out, PGSTAT_KIND_IO, &crate::io::export_io_stats());
+    push_fixed(&mut out, PGSTAT_KIND_IO, &crate::io::export_io_file());
     push_fixed(&mut out, PGSTAT_KIND_SLRU, &crate::slru::export_slru_stats());
     push_fixed(&mut out, PGSTAT_KIND_WAL, &crate::wal::export_wal_stats());
     let mut nameless_slot: Option<u64> = None;
@@ -209,7 +210,7 @@ pub(crate) fn pgstat_write_statsfile() -> PgResult<()> {
         log_file_error(
             fd::get_errno(),
             format!(
-                "could not open temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": %m"
+                "could not open temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": {PCT_M}"
             ),
             "pgstat_write_statsfile",
         );
@@ -234,7 +235,7 @@ pub(crate) fn pgstat_write_statsfile() -> PgResult<()> {
         log_file_error(
             en,
             format!(
-                "could not write temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": %m"
+                "could not write temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": {PCT_M}"
             ),
             "pgstat_write_statsfile",
         );
@@ -247,7 +248,7 @@ pub(crate) fn pgstat_write_statsfile() -> PgResult<()> {
         log_file_error(
             fd::get_errno(),
             format!(
-                "could not close temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": %m"
+                "could not close temporary statistics file \"{PGSTAT_STAT_PERMANENT_TMPFILE}\": {PCT_M}"
             ),
             "pgstat_write_statsfile",
         );
@@ -366,7 +367,7 @@ pub(crate) fn read_statsfile_body(buf: &[u8]) -> Option<()> {
                     PGSTAT_KIND_CHECKPOINTER => {
                         take_payload(&mut c).map(crate::checkpointer::import_checkpointer_stats)
                     }
-                    PGSTAT_KIND_IO => take_payload(&mut c).map(crate::io::import_io_stats),
+                    PGSTAT_KIND_IO => take_payload(&mut c).map(crate::io::import_io_file),
                     PGSTAT_KIND_SLRU => take_payload(&mut c).map(crate::slru::import_slru_stats),
                     PGSTAT_KIND_WAL => take_payload(&mut c).map(crate::wal::import_wal_stats),
                     _ => unreachable!("is_fixed_kind covers every fixed kind"),
@@ -429,12 +430,16 @@ pub(crate) fn read_statsfile_body(buf: &[u8]) -> Option<()> {
                     let name = String::from_utf8_lossy(&namebuf[..nul]);
                     // from_serialized_name: drop stats for slots removed while
                     // shut down (StartupReplicationSlots runs before restore).
-                    let index = match core::str::from_utf8(&namebuf[..nul]) {
-                        Ok(name) => slot_seams::named_replication_slot_info::call(name, true)
-                            .map(|(index, _)| index)
-                            .unwrap_or(-1),
-                        Err(_) => -1,
-                    };
+                    let mut index = -1;
+                    if let Ok(name) = core::str::from_utf8(&namebuf[..nul]) {
+                        let _ = slot_seams::with_named_replication_slot_info::call(
+                            name,
+                            &mut |i, _| {
+                                index = i;
+                                Ok(())
+                            },
+                        );
+                    }
                     if index < 0 {
                         // skip over data for entry we don't care about
                         if c.take(entry_len(kind)).is_none() {
@@ -462,7 +467,9 @@ pub(crate) fn read_statsfile_body(buf: &[u8]) -> Option<()> {
                     PGSTAT_KIND_SUBSCRIPTION => {
                         take_payload(&mut c).map(SharedEntry::Subscription)
                     }
-                    PGSTAT_KIND_BACKEND => take_payload(&mut c).map(SharedEntry::Backend),
+                    PGSTAT_KIND_BACKEND => {
+                        take_payload(&mut c).map(|b| SharedEntry::Backend(Box::new(b)))
+                    }
                     PGSTAT_KIND_REPLSLOT => take_payload(&mut c).map(SharedEntry::ReplSlot),
                     // C stores a fixed kind's 'S' record as an inert hash
                     // entry nothing ever fetches by that key; consume its
@@ -494,6 +501,7 @@ pub(crate) fn read_statsfile_body(buf: &[u8]) -> Option<()> {
 pub(crate) fn pgstat_read_statsfile() {
     let path = stat_path(PGSTAT_STAT_PERMANENT_FILENAME);
     let path_s = path.to_str().expect("stat paths are UTF-8");
+    let _ = elog(DEBUG2, format!("reading stats file \"{PGSTAT_STAT_PERMANENT_FILENAME}\""));
     // vfs-routed (provider-seam reroute).
     let buf = match fd::read_whole_file(path_s) {
         Ok(buf) => buf,
@@ -502,7 +510,7 @@ pub(crate) fn pgstat_read_statsfile() {
                 log_file_error(
                     en,
                     format!(
-                        "could not open statistics file \"{PGSTAT_STAT_PERMANENT_FILENAME}\": %m"
+                        "could not open statistics file \"{PGSTAT_STAT_PERMANENT_FILENAME}\": {PCT_M}"
                     ),
                     "pgstat_read_statsfile",
                 );
@@ -518,6 +526,10 @@ pub(crate) fn pgstat_read_statsfile() {
         );
         pgstat_reset_after_failure();
     }
+    let _ = elog(
+        DEBUG2,
+        format!("removing permanent stats file \"{PGSTAT_STAT_PERMANENT_FILENAME}\""),
+    );
     let _ = fd::pg_unlink(path_s);
 }
 
@@ -529,15 +541,27 @@ pub fn pgstat_restore_stats() -> PgResult<()> {
 // pgstat_discard_stats (pgstat.c:519-547).
 pub fn pgstat_discard_stats() -> PgResult<()> {
     let path = stat_path(PGSTAT_STAT_PERMANENT_FILENAME);
-    if fd::pg_unlink(path.to_str().expect("stat paths are UTF-8")) != 0
-        && fd::get_errno() != libc::ENOENT
-    {
-        log_file_error(
-            fd::get_errno(),
-            format!(
-                "could not unlink permanent statistics file \"{PGSTAT_STAT_PERMANENT_FILENAME}\": %m"
-            ),
-            "pgstat_discard_stats",
+    if fd::pg_unlink(path.to_str().expect("stat paths are UTF-8")) != 0 {
+        if fd::get_errno() == libc::ENOENT {
+            let _ = elog(
+                DEBUG2,
+                format!(
+                    "didn't need to unlink permanent stats file \"{PGSTAT_STAT_PERMANENT_FILENAME}\" - didn't exist"
+                ),
+            );
+        } else {
+            log_file_error(
+                fd::get_errno(),
+                format!(
+                    "could not unlink permanent statistics file \"{PGSTAT_STAT_PERMANENT_FILENAME}\": {PCT_M}"
+                ),
+                "pgstat_discard_stats",
+            );
+        }
+    } else {
+        let _ = elog(
+            DEBUG2,
+            format!("unlinked permanent statistics file \"{PGSTAT_STAT_PERMANENT_FILENAME}\""),
         );
     }
     pgstat_reset_after_failure();

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+mcx = { path = "../../../../_support/mcx" }
 libc = "0.2"
 datum = { path = "../../../../_support/types/datum" }
 types_core = { path = "../../../../_support/types/types_core" }
@@ -12,6 +13,8 @@ types_error = { path = "../../../../_support/types/types_error" }
 types_fmgr = { path = "../../../../_support/types/fmgr" }
 funcapi = { path = "../../fmgr/funcapi" }
 heaptuple = { path = "../../../access/common/heaptuple" }
+tupdesc = { path = "../../../access/common/tupdesc" }
+typcache_seams = { path = "../../cache/typcache_seams" }
 varlena = { path = "../varlena" }
 mbutils = { path = "../../mb/mbutils" }
 acl_seams = { path = "../acl_seams" }

@@ -148,7 +148,7 @@ pub(crate) fn clauselist_selectivity_or_nodes<'mcx>(
         }
         let s2 =
             clause_selectivity_node_ext(run, clause, varrelid, jointype, sjinfo, use_extended_stats)?;
-        s1 = s1 + s2 - s1 * s2;
+        s1 = crate::fma_sites::or_sel(s1, s2);
     }
     Ok(s1)
 }
@@ -592,8 +592,7 @@ fn rowcomparesel<'mcx>(
     } else {
         let mut bms = vars::pull_varnos(run.mcx, larg)?;
         bms.add_members(run.mcx, &vars::pull_varnos(run.mcx, rarg)?)?;
-        debug_assert!(crate::relnode::relids_is_unset(&run.root.outer_join_rels));
-        bms.iter().count() > 1
+        bms.iter().filter(|&r| !relids_is_member(r, &run.root.outer_join_rels)).count() > 1
     };
     if is_join {
         crate::plancat::join_selectivity(run, opno, &args, inputcollid, jointype, sjinfo)

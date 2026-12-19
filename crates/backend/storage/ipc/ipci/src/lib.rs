@@ -9,6 +9,24 @@ use types_guc::GucContext::PGC_INTERNAL;
 use types_guc::GucSource::PGC_S_DYNAMIC_DEFAULT;
 use types_storage::{PGShmemHeader, PGShmemMagic};
 
+/// `shmem_startup_hook_type` (ipci.c:58).
+pub type ShmemStartupHook = fn() -> PgResult<()>;
+
+// shmem_startup_hook (ipci.c:58): the _PG_init chain, in registration order.
+pgsync::process_global! {
+    static SHMEM_STARTUP_HOOKS: pgsync::Mutex<Vec<ShmemStartupHook>> = pgsync::Mutex::new(Vec::new());
+}
+
+/// `shmem_startup_hook = hook` in a library's `_PG_init`.
+pub fn register_shmem_startup_hook(hook: ShmemStartupHook) {
+    SHMEM_STARTUP_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).push(hook);
+}
+
+fn run_shmem_startup_hooks() -> PgResult<()> {
+    let hooks = SHMEM_STARTUP_HOOKS.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    hooks.iter().try_for_each(|hook| hook())
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -62,13 +80,13 @@ pub fn CalculateShmemSize(cfg: &ProcGlobalConfig) -> PgResult<(usize, i32)> {
     size = shmem::add_size(size, pg_sema::PGSemaphoreShmemSize(num_semas)?)?;
     size = shmem::add_size(
         size,
-        dynahash::hash_estimate_size(C_SHMEM_INDEX_SIZE, C_SIZEOF_SHMEM_INDEX_ENT),
+        dynahash::hash_estimate_size(C_SHMEM_INDEX_SIZE, C_SIZEOF_SHMEM_INDEX_ENT)?,
     )?;
     size = shmem::add_size(size, dsm_core::dsm::dsm_estimate_size())?;
     size = shmem::add_size(size, dsm_registry::DSMRegistryShmemSize())?;
     size = shmem::add_size(size, bufmgr::BufferManagerShmemSize()?)?;
-    size = shmem::add_size(size, lock::LockManagerShmemSize(cfg.max_prepared_xacts))?;
-    size = shmem::add_size(size, predicate::PredicateLockShmemSize(cfg.max_prepared_xacts))?;
+    size = shmem::add_size(size, lock::LockManagerShmemSize(cfg.max_prepared_xacts)?)?;
+    size = shmem::add_size(size, predicate::PredicateLockShmemSize(cfg.max_prepared_xacts)?)?;
     size = shmem::add_size(size, lmgr_proc::ProcGlobalShmemSize(cfg)?)?;
     size = shmem::add_size(size, xlogprefetcher::XLogPrefetchShmemSize())?;
     size = shmem::add_size(size, varsup::VarsupShmemSize())?;
@@ -105,7 +123,7 @@ pub fn CalculateShmemSize(cfg: &ProcGlobalConfig) -> PgResult<(usize, i32)> {
     size = shmem::add_size(size, syncscan::SyncScanShmemSize())?;
     size = shmem::add_size(size, commands_async::AsyncShmemSize())?;
     size = shmem::add_size(size, pgstat::shmem::StatsShmemSize()?)?;
-    size = shmem::add_size(size, waitevent::custom::WaitEventCustomShmemSize())?;
+    size = shmem::add_size(size, waitevent::custom::WaitEventCustomShmemSize()?)?;
     size = shmem::add_size(size, slotsync::SlotSyncShmemSize())?;
     size = shmem::add_size(size, aio_core::AioShmemSize()?)?;
 
@@ -154,8 +172,7 @@ pub fn CreateSharedMemoryAndSemaphores(fastpath_lock_groups_per_backend: i32) ->
     }));
     dsm_core::dsm::dsm_postmaster_startup(shim)?;
 
-    // shmem_startup_hook: none can exist, preload libraries are unported.
-    Ok(())
+    run_shmem_startup_hooks()
 }
 
 pub fn CreateOrAttachShmemStructs(cfg: &ProcGlobalConfig) -> PgResult<()> {
@@ -167,6 +184,10 @@ pub fn CreateOrAttachShmemStructs(cfg: &ProcGlobalConfig) -> PgResult<()> {
     varsup::VarsupShmemInit();
     transam_xlog::XLOGShmemInit();
     xlogprefetcher::XLogPrefetchShmemInit();
+    // XLogRecoveryShmemInit (xlogrecovery.c:465-470): the control block's
+    // fields are xlogrecovery statics; the "XLOG Recovery Ctl" ShmemIndex row
+    // is C's.
+    shmem::ShmemInitStruct("XLOG Recovery Ctl", xlogrecovery::XLogRecoveryShmemSize())?;
     clog::CLOGShmemInit()?;
     commit_ts::CommitTsShmemInit()?;
     subtrans::SUBTRANSShmemInit()?;
@@ -179,6 +200,13 @@ pub fn CreateOrAttachShmemStructs(cfg: &ProcGlobalConfig) -> PgResult<()> {
     if !g::IsUnderPostmaster() {
         lmgr_proc::InitProcGlobal(cfg);
     }
+    // InitProcGlobal (proc.c:221-380) carves its header, PGPROC arrays,
+    // fast-path arrays and ProcStructLock through ShmemInitStruct; the live
+    // structures are lmgr_proc statics, the ShmemIndex rows are C's.
+    shmem::ShmemInitStruct("Proc Header", lmgr_proc::C_SIZEOF_PROC_HDR)?;
+    shmem::ShmemInitStruct("PGPROC structures", lmgr_proc::PGProcShmemSize(cfg)?)?;
+    shmem::ShmemInitStruct("Fast-Path Lock Array", lmgr_proc::FastPathLockShmemSize(cfg)?)?;
+    shmem::ShmemInitStruct("ProcStructLock spinlock", lmgr_proc::C_SIZEOF_SLOCK_T)?;
     procarray::ProcArrayShmemInit();
     backend_status_seams::backend_status_shmem_init::call()?;
     twophase::TwoPhaseShmemInit()?;
@@ -191,19 +219,24 @@ pub fn CreateOrAttachShmemStructs(cfg: &ProcGlobalConfig) -> PgResult<()> {
     // live postmaster child plus the postmaster; the thread model's local
     // latch slab is provisioned here for that count.
     latch::LocalLatchSlabInit(max_live_children as usize + 1);
+    // The waiter slab behind C's per-process latch wait set is provisioned for the same count.
+    waiter::WaiterSlabInit(max_live_children as usize + 1);
     procsignal::ProcSignalShmemInit();
     checkpointer::CheckpointerShmemInit(g::NBuffers())?;
     autovacuum::AutoVacuumShmemInit()?;
     slot::ReplicationSlotsShmemInit();
     origin::ReplicationOriginShmemInit()?;
     walsender::WalSndShmemInit(cfg.max_wal_senders)?;
-    walsummarizer::WalSummarizerShmemInit();
     walreceiverfuncs::WalRcvShmemInit()?;
+    walsummarizer::WalSummarizerShmemInit();
     pgarch::PgArchShmemInit()?;
     slotsync::SlotSyncShmemInit()?;
     nbtree::BTreeShmemInit()?;
     syncscan::SyncScanShmemInit()?;
     commands_async::AsyncShmemInit()?;
+    // StatsShmemInit (pgstat_shmem.c:155-162): the stats store is pgstat's
+    // mutex-guarded map; the "Shared Memory Stats" ShmemIndex row is C's.
+    shmem::ShmemInitStruct("Shared Memory Stats", pgstat::shmem::StatsShmemSize()?)?;
     waitevent::custom::WaitEventCustomShmemInit()?;
     aio_core::AioShmemInit()?;
 
@@ -264,7 +297,8 @@ pub fn ResetShmemAfterCrash() -> PgResult<()> {
     waitevent::custom::WaitEventCustomShmemResetAfterCrash();
     aio_core::AioShmemResetAfterCrash()?;
 
-    dsm_core::dsm::dsm_postmaster_startup_after_crash()
+    dsm_core::dsm::dsm_postmaster_startup_after_crash()?;
+    run_shmem_startup_hooks()
 }
 
 pub fn InitializeShmemGUCs(fastpath_lock_groups_per_backend: i32) -> PgResult<()> {

@@ -54,6 +54,19 @@ fn install_fixtures() {
         });
         seam::end_tup_output::set(|_tstate| {
             EVENTS.with(|e| e.borrow_mut().push(Event::End));
+            let poisoned = EVENTS.with(|e| {
+                e.borrow().iter().any(|ev| {
+                    matches!(ev, Event::Row(vs)
+                        if vs.iter().any(|v| matches!(v, Some(ResultValue::Text(s)) if s == "/poison")))
+                })
+            });
+            if poisoned {
+                return Err(Box::new(
+                    ::types_error::PgError::error("character with byte sequence 0xe6 0x97 0xa5 in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\"")
+                        .with_sqlstate(types_error::ERRCODE_UNTRANSLATABLE_CHARACTER),
+                ));
+            }
+            Ok(())
         });
     });
 }
@@ -74,6 +87,32 @@ fn format_lsn_matches_c() {
     assert_eq!(format_lsn(0), "0/0");
     assert_eq!(format_lsn(0x0000_0001_ABCD_EF12), "1/ABCDEF12");
     assert_eq!(format_lsn(0xDEAD_BEEF_0000_0010), "DEADBEEF/10");
+}
+
+// printsimple.c:96: a tablespace path the client encoding cannot represent
+// fails the result-set send as an ERROR that begin_backup propagates.
+#[test]
+fn tablespace_list_send_failure_propagates() {
+    let ctx = setup();
+    let mcx = ctx.mcx();
+
+    let mut sink = bbsink_copystream_new(mcx, true);
+    let mut state = BbsinkState {
+        tablespaces: vec![
+            TablespaceInfo { oid: 16384, path: Some("/poison".into()), rpath: None, size: 0 },
+            TablespaceInfo { oid: 0, path: None, rpath: None, size: -1 },
+        ],
+        tablespace_num: 0,
+        bytes_done: 0,
+        bytes_total: 0,
+        bytes_total_is_valid: false,
+        startptr: 0x0000_0001_0000_00A0,
+        starttli: 7,
+    };
+
+    let err = ::sink::bbsink_begin_backup(&mut sink, &mut state, 8192)
+        .expect_err("untranslatable tablespace path must be an ERROR");
+    assert_eq!(err.sqlstate(), types_error::ERRCODE_UNTRANSLATABLE_CHARACTER);
 }
 
 #[test]
@@ -237,6 +276,38 @@ fn archive_contents_no_report_when_time_threshold_not_met() {
     ::sink::bbsink_archive_contents(&mut sink, &mut state, 1).unwrap();
 
     assert_eq!(drain(), vec![]);
+}
+
+#[test]
+fn archive_contents_reports_progress_after_nobegin_start_time() {
+    let ctx = setup();
+    let mcx = ctx.mcx();
+    NOW.with(|n| n.set(TimestampTz::MIN));
+    let mut sink = bbsink_copystream_new(mcx, false);
+    let mut state = BbsinkState { startptr: 0, starttli: 1, ..Default::default() };
+    ::sink::bbsink_begin_backup(&mut sink, &mut state, 8192).unwrap();
+    drain();
+
+    let progress = |bytes_done: u64| {
+        let mut prog = vec![b'p'];
+        prog.extend_from_slice(&bytes_done.to_be_bytes());
+        vec![Event::Msg(PQ_MSG_COPY_DATA, prog), Event::Flush]
+    };
+
+    state.bytes_done = PROGRESS_REPORT_BYTE_INTERVAL;
+    NOW.with(|n| n.set(3));
+    ::sink::bbsink_archive_contents(&mut sink, &mut state, 1).unwrap();
+    assert_eq!(drain(), progress(state.bytes_done));
+
+    state.bytes_done += PROGRESS_REPORT_BYTE_INTERVAL;
+    NOW.with(|n| n.set(3 + 999_000));
+    ::sink::bbsink_archive_contents(&mut sink, &mut state, 1).unwrap();
+    assert_eq!(drain(), vec![]);
+
+    state.bytes_done += PROGRESS_REPORT_BYTE_INTERVAL;
+    NOW.with(|n| n.set(3 + 1_000_000));
+    ::sink::bbsink_archive_contents(&mut sink, &mut state, 1).unwrap();
+    assert_eq!(drain(), progress(state.bytes_done));
 }
 
 #[test]

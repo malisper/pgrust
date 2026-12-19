@@ -42,6 +42,7 @@
 
 mod blocking;
 mod clock;
+pub mod cpuset;
 mod funnel;
 mod ledger;
 
@@ -102,7 +103,7 @@ mod tests;
 
 use std::sync::Arc;
 
-pub use blocking::{blocking_io_section, BlockingIoSection, PermitThreadReg};
+pub use blocking::{blocking_io_section, over_width_section, BlockingIoSection, PermitThreadReg};
 pub use clock::{Clock, MonotonicClock, VirtualClock};
 pub use funnel::{
     DrainStep, FunnelDrain, FunnelProducer, PushOutcome, RowEmitWork, RowFunnel, SpscRing,
@@ -230,8 +231,19 @@ impl RuntimeConfig {
     }
 }
 
-/// Default K of §2.8 ("default small"): 2 standbys.
-pub const DEFAULT_STANDBYS: usize = 2;
+/// Default K of §2.8: 0 standbys (was 2 until 2026-09-15; lane wake).
+/// Every pool thread wakes on every publish, and the kernel places the
+/// burst before any wakee runs: with `cores + 2` wakees on `cores` CPUs two
+/// pairs were stacked on one CPU each, and a stacked pair stayed stacked
+/// for the whole phase (both cache-hot to the load balancer), so the
+/// second thread's first claim waited a scheduler slice (1.1 / 3.2 / 6.3 ms
+/// on a c8g.4xlarge) — 51 % of the pool runs of a short statement. With
+/// K = 0 that share is 18 %, and 0.1 % once the workers are pinned one per
+/// core (launch_backend cpuaff, default ON since the same lane). Standbys
+/// only ever mattered to declared blocking sections (spill I/O in the row
+/// executor; Gravity declares none); `PGRUST_RUNTIME_STANDBYS=2` restores
+/// them.
+pub const DEFAULT_STANDBYS: usize = 0;
 
 #[cfg(not(loom))]
 impl RuntimeConfig {
@@ -243,7 +255,13 @@ impl RuntimeConfig {
         fn env_u64(name: &str) -> Option<u64> {
             std::env::var(name).ok().and_then(|v| v.parse().ok())
         }
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        // Never more workers than the CPUs the pool may run on (the
+        // allowed set, one NUMA node when pinned on a multi-node box —
+        // `cpuset`); an explicit PGRUST_RUNTIME_WORKERS is taken as given.
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(cpuset::plan().workers_cap());
         let workers = env_u64("PGRUST_RUNTIME_WORKERS").map(|n| n.max(1) as usize).unwrap_or(cores);
         let standbys =
             env_u64("PGRUST_RUNTIME_STANDBYS").map(|n| n as usize).unwrap_or(DEFAULT_STANDBYS);
@@ -801,7 +819,7 @@ impl Runtime {
         }
     }
 
-    /// POOL-QOS (GL-POOLDB-1 mitigation): [`Runtime::drive_pinned`] for a
+    /// POOL-QOS (regression mitigation): [`Runtime::drive_pinned`] for a
     /// POOL SERVE's nested drive — identical STEP-V2 loop plus the three
     /// class-aware moves, all inert when `PGRUST_RUNTIME_POOL_QOS=0` or no
     /// interactive demand exists:
@@ -861,7 +879,7 @@ impl Runtime {
                 Step::Ran => {
                     retries = 0;
                     if !interactive {
-                        // Memory governor (GL-CONCMEM-1): both QoS moves
+                        // Memory governor (regression): both QoS moves
                         // below multiply concurrently-live engagement
                         // working sets (round-robin progress keeps every
                         // partial state resident). Over the bar, hold them
@@ -1066,7 +1084,7 @@ impl Runtime {
         &self.sched.permits
     }
 
-    /// GL-STMTTASK-2 change 3 (inline-execute, the Cilk work-first / Go
+    /// regression change 3 (inline-execute, the Cilk work-first / Go
     /// run-on-arrival doctrine): borrow one execution seat WITHOUT waiting
     /// — the session thread is about to execute an admitted statement
     /// ITSELF instead of enqueuing it to the pool. None = no seat free
@@ -1082,10 +1100,22 @@ impl Runtime {
         }
     }
 
-    /// GL-STMTTASK-2 (wake elision): true ⇔ PGRUST_POOL_WAKE_SPINNER armed
+    /// regression (wake elision): true ⇔ PGRUST_POOL_WAKE_SPINNER armed
     /// (and the step-v2 loop is live).
     pub fn wake_spinner_armed(&self) -> bool {
         sched::wake_spinner_enabled()
+    }
+
+    /// Lane wakelit arm (iv): true ⇔ `PGRUST_POOL_WAKE_TREE=1` (step-v2 loop).
+    pub fn wake_tree_armed(&self) -> bool {
+        sched::wake_tree_enabled()
+    }
+
+    /// Lane wakelit arm (iv): a woken worker continues the wake tree (pops
+    /// up to two more parked workers while the publish's fan-out is
+    /// outstanding) before it searches for work.
+    pub fn wake_tree_continue(&self) {
+        self.sched.park.wake_tree_continue();
     }
 
     /// Total actual thread unparks the pool park lot performed (the wakeup
@@ -1094,7 +1124,7 @@ impl Runtime {
         self.sched.park.unparks()
     }
 
-    /// GL-STMTTASK-2 (wake elision): mark this pool worker as a SEARCHER
+    /// regression (wake elision): mark this pool worker as a SEARCHER
     /// (spin_enter). The pool loop arms it at loop start and re-arms after
     /// each Ran step; worker_step's claim points and the directed park
     /// consume it.
@@ -1104,7 +1134,7 @@ impl Runtime {
         local.spinning = true;
     }
 
-    /// GL-STMTTASK flip fix: drop the searcher mark before a BLOCKING
+    /// regression flip fix: drop the searcher mark before a BLOCKING
     /// loop-top permit acquire (a blocked thread is not searching — an
     /// elided wake against it strands work behind the block). Pairs with a
     /// spin_enter_worker re-arm after the acquire.
@@ -1115,7 +1145,7 @@ impl Runtime {
         }
     }
 
-    /// GL-STMTTASK-2 (wake elision): directed park for the step-v2 pool
+    /// regression (wake elision): directed park for the step-v2 pool
     /// loop — registers on the LIFO idle stack and consumes the worker's
     /// search-phase mark; on return the worker re-enters the search phase
     /// (mark re-armed here so the elision window never gaps).
@@ -1203,7 +1233,7 @@ impl Runtime {
     }
 }
 
-/// GL-STMTTASK-2 quantum yield: is THIS thread inside a declared blocking
+/// regression quantum yield: is THIS thread inside a declared blocking
 /// section (permit donated)? The yield governor's double-release guard;
 /// one TLS load.
 #[cfg(not(loom))]
@@ -1329,7 +1359,7 @@ impl Drop for ParallelWidthLease {
 
 /// RAII lease of one external pin-board lane (see
 /// [`Runtime::acquire_external_lane`]).
-/// GL-STMTTASK-2 change 3: an inline-execute seat — one execution permit
+/// regression change 3: an inline-execute seat — one execution permit
 /// borrowed by a SESSION thread for the span of a statement it runs itself
 /// (see [`Runtime::try_borrow_seat`]). RAII: the permit returns on drop,
 /// on every exit path (completion, error, cancel unwind).

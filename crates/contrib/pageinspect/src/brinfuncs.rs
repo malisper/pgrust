@@ -84,7 +84,13 @@ pub(crate) fn fc_brin_metapage_info(
 
     // SAFETY: the arming context outlives this call.
     let mcx = unsafe { fcinfo.result_mcx_detached() };
-    let tupdesc = composite_tupdesc(mcx, flinfo)?;
+    let tupdesc = composite_tupdesc(mcx, flinfo, fcinfo)?;
+    // C forms values[4] for whatever natts the caller declared
+    // (brinfuncs.c:349-375); refuse a wider definition instead of reading
+    // past the arrays (deliberate divergence).
+    if tupdesc.natts > 4 {
+        return Err(wrong_column_count());
+    }
 
     let meta = types_brin::brin_meta_read(&page.page_ref());
     let values = [
@@ -104,6 +110,7 @@ pub(crate) fn fc_brin_revmap_data(
     require_superuser("raw page")?;
 
     let rows = if !flinfo.has_fn_extra() {
+        require_set_context(fcinfo)?;
         let page = RawPage::arg(fcinfo, 0)?;
         verify_brin_page(&page, BRIN_PAGETYPE_REVMAP, "revmap")?;
         if page_is_new(page.bytes()) {
@@ -112,7 +119,7 @@ pub(crate) fn fc_brin_revmap_data(
         let mut rows = Vec::with_capacity(REVMAP_PAGE_MAXITEMS);
         for idx in 0..REVMAP_PAGE_MAXITEMS {
             let ip = types_brin::revmap_get_tid(&page.page_ref(), idx);
-            rows.push(tid_bytes(ip).to_vec());
+            rows.push(::mcx::std_vec_from_slice("pageinspect", &tid_bytes(ip))?);
         }
         Some(rows)
     } else {
@@ -133,21 +140,16 @@ pub(crate) fn fc_brin_page_items(
     let mut srf = funcapi::InitMaterializedSRF(mcx, flinfo, fcinfo, 0)?;
 
     // 1.12 added the "empty" column in the middle; refuse older definitions.
-    if (srf.tupdesc.natts as usize) < 8 {
-        return Err(Box::new(
-            PgError::error("function has wrong number of declared columns")
-                .with_sqlstate(types_error::ERRCODE_INVALID_FUNCTION_DEFINITION)
-                .with_hint(
-                    "To resolve the problem, update the \"pageinspect\" extension to the latest version.",
-                ),
-        ));
+    // Wider ones too: C fills fixed eight-slot arrays (brinfuncs.c:217) and
+    // tuplestore_putvalues reads past them (deliberate divergence).
+    if (srf.tupdesc.natts as usize) != 8 {
+        return Err(wrong_column_count());
     }
 
     let index_relid = fcinfo.arg(1).as_oid();
     let index_rel = relation::relation_open(mcx, index_relid, types_rel::AccessShareLock)?;
-    // C brin_page_items opens the relation with index_open(), which permits both
-    // RELKIND_INDEX and RELKIND_PARTITIONED_INDEX (validate_relation_kind);
-    // only IS_BRIN then rejects non-BRIN indexes (brinfuncs.c:165).
+    // index_open() admits partitioned indexes too; only IS_BRIN rejects
+    // non-BRIN ones (brinfuncs.c:165).
     if index_rel.rd_rel.relkind != RELKIND_INDEX
         && index_rel.rd_rel.relkind != RELKIND_PARTITIONED_INDEX
     {
@@ -178,10 +180,10 @@ pub(crate) fn fc_brin_page_items(
     let natts = bdesc.bd_tupdesc.natts as usize;
 
     // Resolve output functions for every stored type once.
-    let mut out_fns: Vec<Vec<FmgrInfo>> = Vec::with_capacity(natts);
+    let mut out_fns: Vec<Vec<FmgrInfo>> = ::mcx::std_vec_with_capacity("contrib", natts)?;
     for attno in 1..=natts {
         let col = &bdesc.bd_info[attno - 1];
-        let mut fns = Vec::with_capacity(col.oi_nstored as usize);
+        let mut fns = ::mcx::std_vec_with_capacity("contrib", col.oi_nstored as usize)?;
         for i in 0..col.oi_nstored as usize {
             let (output, _isvarlena) = lsyscache::getTypeOutputInfo(col.oi_typids[i])?;
             fns.push(fmgr_core::fmgr_info(output)?);

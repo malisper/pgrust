@@ -40,9 +40,15 @@ fn oid_key(attno: i32, arg: Oid) -> ScanKeyData {
     key
 }
 
-fn delete_where(mcx: Mcx<'_>, relid: Oid, index_id: Oid, keys: &[ScanKeyData]) -> PgResult<()> {
+fn delete_where(
+    mcx: Mcx<'_>,
+    relid: Oid,
+    index_id: Oid,
+    index_ok: bool,
+    keys: &[ScanKeyData],
+) -> PgResult<()> {
     let rel = table::table_open(mcx, relid, RowExclusiveLock)?;
-    let mut scan = genam::systable_beginscan(mcx, &rel, index_id, true, None, keys)?;
+    let mut scan = genam::systable_beginscan(mcx, &rel, index_id, index_ok, None, keys)?;
     while let Some(tup) = genam::systable_getnext(mcx, &mut scan)? {
         catalog_indexing::CatalogTupleDelete(&rel, &tup.t_self)?;
     }
@@ -60,16 +66,18 @@ fn delete_shared_object_rows(
     classoid: Oid,
 ) -> PgResult<()> {
     let keys = [oid_key(1, oid), oid_key(2, classoid)];
-    delete_where(mcx, relid, index_id, &keys)
+    delete_where(mcx, relid, index_id, true, &keys)
 }
 
-// DropSetting (pg_db_role_setting.c) with databaseid valid, roleid invalid.
+// DropSetting (pg_db_role_setting.c:199) with databaseid valid, roleid
+// invalid: table_beginscan_catalog, never the index.
 fn drop_setting(mcx: Mcx<'_>, databaseid: Oid) -> PgResult<()> {
     let keys = [oid_key(1, databaseid)];
     delete_where(
         mcx,
         DbRoleSettingRelationId,
         DbRoleSettingDatidRolidIndexId,
+        false,
         &keys,
     )
 }
@@ -123,9 +131,9 @@ fn set_database_invalid(
     };
     let desc = pgdbrel.descr();
     let natts = desc.natts as usize;
-    let mut values = vec![Datum::null(); natts];
-    let isnull = vec![false; natts];
-    let mut replace = vec![false; natts];
+    let mut values = ::mcx::std_vec_from_elem("commands", Datum::null(), natts)?;
+    let isnull = ::mcx::std_vec_from_elem("commands", false, natts)?;
+    let mut replace = ::mcx::std_vec_from_elem("commands", false, natts)?;
     values[Anum_pg_database_datconnlimit as usize - 1] = Datum::from_i32(DATCONNLIMIT_INVALID_DB);
     replace[Anum_pg_database_datconnlimit as usize - 1] = true;
     let newtup =
@@ -266,6 +274,8 @@ fn dropdb_guts(
         )?;
     }
 
+    objectaccess::InvokeObjectDropHook(DATABASE_RELATION_ID, db_id, 0)?;
+
     if db.datistemplate {
         return Err(ereport(ERROR)
             .errcode(ERRCODE_WRONG_OBJECT_TYPE)
@@ -378,6 +388,7 @@ fn dropdb_guts(
 
     bufmgr::DropDatabaseBuffers(db_id)?;
     smgr::ForgetDatabaseSyncRequests(db_id)?;
+    l2cache::forget_database(db_id);
 
     if request_checkpoint {
         checkpointer::RequestCheckpoint(

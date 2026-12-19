@@ -53,19 +53,25 @@ fn deflist_bad_format() {
     for bad in [&b"k v"[..], b"k = 'unterminated", b"k ="] {
         assert!(deserialize_deflist(ctx.mcx(), bad).is_err(), "{:?}", bad);
     }
+    let err = deserialize_deflist(ctx.mcx(), b"MaxWords\xff").err().expect("bad format");
+    assert_eq!(
+        err.message_raw.as_deref(),
+        Some(&b"invalid parameter list format: \"MaxWords\xff\""[..])
+    );
+    assert_eq!(err.message(), "invalid parameter list format: \"MaxWords\u{fffd}\"");
 }
 
 #[test]
 fn def_get_boolean_matrix() {
     use ts_locale::dict_api::def_get_boolean;
-    assert!(def_get_boolean(b"x", b"1", Some(1)).unwrap());
-    assert!(!def_get_boolean(b"x", b"0", Some(0)).unwrap());
-    assert!(def_get_boolean(b"x", b"true", None).unwrap());
-    assert!(!def_get_boolean(b"x", b"off", None).unwrap());
-    assert!(def_get_boolean(b"x", b"2", Some(2)).is_err());
+    assert!(def_get_boolean(b"x", Some(b"1".as_slice()), Some(1)).unwrap());
+    assert!(!def_get_boolean(b"x", Some(b"0".as_slice()), Some(0)).unwrap());
+    assert!(def_get_boolean(b"x", Some(b"true".as_slice()), None).unwrap());
+    assert!(!def_get_boolean(b"x", Some(b"off".as_slice()), None).unwrap());
+    assert!(def_get_boolean(b"x", Some(b"2".as_slice()), Some(2)).is_err());
     // Quoted '1' is a String node in C: not accepted.
-    assert!(def_get_boolean(b"x", b"1", None).is_err());
-    let err = def_get_boolean(b"casesensitive", b"2", Some(2)).unwrap_err();
+    assert!(def_get_boolean(b"x", Some(b"1".as_slice()), None).is_err());
+    let err = def_get_boolean(b"casesensitive", Some(b"2".as_slice()), Some(2)).unwrap_err();
     assert_eq!(err.message(), "casesensitive requires a Boolean value");
 }
 
@@ -145,4 +151,56 @@ fn config_map_shape_matches_c() {
     let hundred: Vec<(i32, Oid)> = (1..=100).map(|i| (5, i as Oid)).collect();
     assert_eq!(config_map_of(&hundred).expect("100 per token type is the cap")[5].dict_ids.len(), 100);
     assert!(config_map_of(&[]).expect("no rows").is_empty());
+}
+
+#[test]
+fn dictionary_rebuild_reuses_retained_entry_and_context() {
+    syscache_seams::lookup_pg_ts_dict_shape::set(|_, _| {
+        Ok(Some(syscache_seams::PgTsDictShape {
+            dictname: Default::default(),
+            dictnamespace: 1,
+            dicttemplate: 1,
+            dictinitoption: None,
+        }))
+    });
+    syscache_seams::lookup_pg_ts_template_shape::set(|_| {
+        Ok(Some(syscache_seams::PgTsTemplateShape {
+            tmplinit: InvalidOid,
+            tmpllexize: with_state(|st| st.current_config),
+        }))
+    });
+    fmgr_seams::fmgr_info::set(|oid| {
+        Ok(FmgrInfo::new(
+            |info, _| Ok(Datum::from_usize(info.unwrap().fn_oid as usize)),
+            oid,
+            4,
+            false,
+            false,
+        ))
+    });
+    with_state(|st| st.current_config = 11);
+    let retained = lookup_ts_dictionary_cache(42).unwrap();
+    let ctx = {
+        let state = retained.state.borrow();
+        mcx::alloc_leak_in(state.ctx.mcx(), 42_u64).unwrap();
+        &*state.ctx as *const MemoryContext
+    };
+    let results = MemoryContext::new("dictionary-test");
+    assert_eq!(
+        retained
+            .call_lexize(results.mcx(), b"sample", None)
+            .unwrap(),
+        11
+    );
+    InvalidateDictCallBack(Datum::null(), TSDICTOID, 0);
+    with_state(|st| st.current_config = 12);
+    let rebuilt = lookup_ts_dictionary_cache(42).unwrap();
+    assert!(Rc::ptr_eq(&retained, &rebuilt));
+    assert_eq!(ctx, &*rebuilt.state.borrow().ctx as *const MemoryContext);
+    assert_eq!(
+        retained
+            .call_lexize(results.mcx(), b"sample", None)
+            .unwrap(),
+        12
+    );
 }

@@ -323,6 +323,19 @@ fn lockfile_lifecycle() {
     UnlinkLockFiles(0, 0);
     assert!(std::fs::metadata(DIRECTORY_LOCK_FILE).is_err());
     assert!(std::fs::metadata(format!("{socketfile}.lock")).is_err());
+
+    // miscinit.c:1275 open(..., pg_file_create_mode): a group-access cluster's
+    // lock files are 0640, not a hard-wired 0600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fd::vfd::set_pg_file_create_mode(0o640);
+        CreateDataDirLockFile(true).unwrap();
+        let mode = std::fs::metadata(DIRECTORY_LOCK_FILE).unwrap().permissions().mode() & 0o777;
+        fd::vfd::set_pg_file_create_mode(0o600);
+        UnlinkLockFiles(0, 0);
+        assert_eq!(mode, 0o640);
+    }
 }
 
 #[test]

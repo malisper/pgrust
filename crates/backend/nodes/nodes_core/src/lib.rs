@@ -1002,6 +1002,8 @@ pub fn walk_select_stmt<'mcx, W: NodeWalker<'mcx> + ?Sized>(
     s: &'mcx SelectStmt<'mcx>,
     w: &mut W,
 ) -> PgResult<bool> {
+    // C nodeFuncs.c:4010: set-op chains recurse through larg/rarg here.
+    stack_depth_core::check_stack_depth()?;
     if let types_nodes::DistinctClause::On(l) = &s.distinctClause {
         if walk_list(l, w)? {
             return Ok(true);
@@ -1618,8 +1620,8 @@ pub fn expression_tree_mutator_dyn<'mcx>(
         }
         NodeTag::T_Aggref => {
             let a = node.as_variant::<Aggref>().unwrap();
-            let args = mutate_list_dyn(mcx, &a.args, m)?;
             let directargs = mutate_list_dyn(mcx, &a.aggdirectargs, m)?;
+            let args = mutate_list_dyn(mcx, &a.args, m)?;
             let aggorder = mutate_list_dyn(mcx, &a.aggorder, m)?;
             let aggdistinct = mutate_list_dyn(mcx, &a.aggdistinct, m)?;
             let aggfilter = match a.aggfilter {
